@@ -1,24 +1,58 @@
+"""Tests for ImageWriter DD mode, verification, and Windows autounattend.xml generation."""
+
+import os
+import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+
 from core.image_writer import ImageWriter
+from core.models import WindowsCustomizeOptions
+
 
 class TestImageWriter(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
         self.writer = ImageWriter()
 
-    def test_instantiation(self):
-        self.assertIsInstance(self.writer, ImageWriter)
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
 
-    def test_detect_iso_type_filename(self):
-        result = self.writer._detect_iso_type('Windows10.iso')
-        self.assertEqual(result, 'windows')
-        result = self.writer._detect_iso_type('ubuntu-22.04.iso')
-        self.assertEqual(result, 'linux')
-        result = self.writer._detect_iso_type('FreeDOS.iso')
-        self.assertEqual(result, 'freedos')
+    def test_dd_write_and_verify(self) -> None:
+        src = os.path.join(self.tmp.name, "src.img")
+        dst = os.path.join(self.tmp.name, "dst.img")
+        payload = os.urandom(512 * 1024)
+        with open(src, "wb") as f:
+            f.write(payload)
+        with open(dst, "wb") as f:
+            f.write(b"\x00" * len(payload))
 
-    def test_write_iso_file_not_found(self):
-        success = self.writer.write_iso('nonexistent.iso', 'Z:')
-        self.assertFalse(success)
+        ok, msg = self.writer.write_dd_image(src, dst, verify=True)
+        self.assertTrue(ok, msg)
+        with open(dst, "rb") as f:
+            self.assertEqual(f.read(), payload)
+
+    def test_windows_autounattend_generation(self) -> None:
+        opts = WindowsCustomizeOptions(
+            enabled=True,
+            bypass_tpm_ram_secureboot=True,
+            bypass_online_account=True,
+            disable_data_collection=True,
+            disable_bitlocker=True,
+            create_local_account=True,
+            local_username="SmartUser",
+        )
+        xml_path = ImageWriter.apply_windows_customization(self.tmp.name, opts)
+        self.assertTrue(os.path.isfile(xml_path))
+        tree = ET.parse(xml_path)
+        root = tree.getroot()
+        with open(xml_path, "r", encoding="utf-8") as f:
+            xml_text = f.read()
+        self.assertIn("BypassTPMCheck", xml_text)
+        self.assertIn("BypassNRO", xml_text)
+        self.assertIn("PreventDeviceEncryption", xml_text)
+        self.assertIn("SmartUser", xml_text)
+        self.assertTrue(root.tag.endswith("unattend"))
+
 
 if __name__ == "__main__":
     unittest.main()

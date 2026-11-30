@@ -1,5 +1,3 @@
-"""
-SmartBoot - A Rufus-like USB bootable media creation tool
-"""
+"""SmartBoot — Rufus-inspired cross-platform bootable USB media creator."""
 
-__version__ = '0.1.0'
+from core.version import __app_name__, __version__

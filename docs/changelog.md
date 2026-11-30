@@ -1,132 +1,21 @@
 # Changelog
 
-All notable changes to SmartBoot will be documented in this file.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-
-## [Unreleased]
+## [2.0.0] — Complete Rufus-Aligned Rebuild
 
 ### Added
-- Initial release of SmartBoot
-- USB device detection for Windows, Linux, and macOS
-- ISO file validation and type detection
-- Support for Windows, Linux, FreeDOS, and generic ISOs
-- Disk formatting with multiple filesystems (FAT32, NTFS, exFAT, UDF, ReFS, ext2/3/4, APFS, HFS+)
-- Partition scheme support (MBR and GPT)
-- Boot type options (BIOS, UEFI, Dual, FreeDOS)
-- Boot sector writing for all platforms
-- Direct write mode (dd-like)
-- SVG icon system with `get_icon()` function for consistent icon rendering
-- Background threading for USB device refresh to prevent UI freezing
-- Background threading for ISO info loading to prevent UI freezing
-- ISOManager methods: `compute_checksum()`, `verify_checksum()`, `_format_size()`, `_is_hybrid_iso()`, `_read_volume_label()`, `_recommend_fs()`
-- EFI boot detection for ISO files
-- Automatic ISO history tracking in `get_iso_info()`
-
-### Changed
-- Improved ISO type detection with better FreeDOS recognition (supports "fd" abbreviations)
-- Changed "Unknown (small ISO)" to "Generic" for clearer type naming
-- Enhanced `get_iso_info()` to include: `is_hybrid`, `has_efi`, `persistence_capable`, `recommended_fs`, `recommended_scheme`, `min_usb_bytes`, `label`
-- Improved copy tree cancellation handling with additional cancel checks
-- Adjusted default window size to 800x780 (from 800x850) for better fit
-- Adjusted minimum window size to 750x700 (from 750x750)
+- **Rufus-structured PyQt5 UI** (`gui/main_window.py`, `gui/dialogs.py`):
+  - *Drive Properties* group with Device, Boot selection, dynamic *Image option* (Windows), dynamic *Persistent partition size* slider (Linux Live), Partition scheme, Target system, and collapsible *Advanced drive properties* (*List USB Hard Drives*, *Add fixes for old BIOSes*, *Use Rufus MBR with BIOS ID*).
+  - *Format Options* group with Volume label, File system, Cluster size, and collapsible *Advanced format options* (*Quick format*, *Extended label and icon files*, *Verify written files*, *Check device for bad blocks* with 1–4 pass selector).
+  - *Status* progress bar and Rufus-style bottom bar (*Log*, *About*, *START*, *CLOSE*/*CANCEL*).
+  - **Checksums dialog** (`#`): Single-pass MD5, SHA1, SHA256, SHA512 with Copy buttons and instant expected-hash verification.
+  - **ISOHybrid Write Mode dialog**: Prompts for ISO Image mode vs. DD Image mode.
+  - **Windows User Experience dialog**: Generates `autounattend.xml` for TPM/RAM/SecureBoot bypass, MSA bypass (`BypassNRO`), telemetry opt-out, BitLocker disable, and local account creation.
+  - **Live Log dialog**: Real-time log stream with Save, Copy, and Clear actions.
+- **Pure-Python ISO9660 / El Torito / Hybrid / UDF analyzer & extractor** (`core/iso_manager.py`).
+- **Typed domain models** (`core/models.py`) replacing untyped dictionary payloads.
+- **Complete test suite** (`tests/`) testing binary ISO parsing/extraction, checksums, DD write/verify, `autounattend.xml` generation, bad-block scans, MBR/PE-COFF UEFI helpers, and GUI construction.
+- **noVNC web display integration** (`server.mjs`, `package.json`) for headless environments.
 
 ### Fixed
-- Icon visibility issues - icons now properly display using SVG rendering
-- UI freezing during device refresh and ISO loading operations
-- Test suite failures - all 122 tests now passing
-- Window title icon not displaying
-- Copy tree cancellation not working correctly
-- Progress tracking and logging
-- PyQt5-based GUI
-
-### Known Issues
-- Import error in usb_manager.py and iso_manager.py (BootSectorManager import path)
-- Wrong device key access in boot_sector/windows.py (uses 'drive' instead of 'drive_letter')
-- Missing device number validation in disk_formatter.py
-- Linux device path inconsistency
-- Missing error handling for missing device keys
-
-## [0.1.0] - TBD
-
-### Planned Features
-- Command-line interface
-- Multi-boot USB support
-- Persistent storage for Linux live USBs
-- ISO verification (checksums)
-- Written data verification
-- Configuration profiles
-- Batch processing
-- Plugin system for additional filesystems/bootloaders
-- Internationalization (i18n)
-- Standalone executable builds
-- Performance optimizations
-- Caching mechanisms
-
-### Planned Improvements
-- Better error handling and user feedback
-- Asynchronous operations for non-blocking UI
-- Enhanced device detection
-- More robust boot sector writing
-- Additional bootloader support (GRUB2, Syslinux, etc.)
-- Windows To Go support
-- Secure Boot compatibility improvements
-- Better fallback mechanisms
-
-## Version History
-
-### Version 0.1.0 (Upcoming)
-- Initial public release
-- Core functionality for creating bootable USB drives
-- Cross-platform support (Windows, Linux, macOS)
-- Basic GUI with essential features
-
----
-
-## Categories
-
-### Added
-- New features
-- New capabilities
-
-### Changed
-- Changes in existing functionality
-- Feature modifications
-
-### Deprecated
-- Soon-to-be removed features
-
-### Removed
-- Removed features
-
-### Fixed
-- Bug fixes
-- Issue resolutions
-
-### Security
-- Security vulnerability fixes
-
----
-
-## Release Notes Format
-
-Each release will include:
-- Version number
-- Release date
-- Summary of changes
-- Known issues
-- Upgrade instructions (if applicable)
-- Download links
-
----
-
-## Reporting Issues
-
-Found a bug? Have a suggestion? Please report it on the [GitHub Issues](https://github.com/zikani/smartboot/issues) page.
-
----
-
-## Contributing
-
-Want to contribute? See the [Contributing Guide](contributing.md) for details.
+- Eliminated legacy `BootSectorManager` import mismatches, Windows `'drive'` vs `'mount_point'` key errors, missing `resources/icons.py`, and missing device path validation.
+- Removed all simulated/dummy device fallbacks; hardware enumeration strictly reflects actual attached OS devices.

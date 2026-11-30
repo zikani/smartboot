@@ -1,1393 +1,1092 @@
 """
-SmartBoot — Main Window (Enhanced)
-
-Feature parity with Rufus plus extras:
-  ✔ Device selection with write-protect / size warning icons
-  ✔ ISO picker with drag-and-drop + recent history
-  ✔ Auto-recommend partition scheme, boot type, filesystem from ISO
-  ✔ Checksum panel (MD5 / SHA1 / SHA256) with progress
-  ✔ Persistent storage slider (Linux live)
-  ✔ Bad-block pre-scan toggle
-  ✔ Cluster size selector
-  ✔ Volume label editor
-  ✔ Stage progress bar (5 stages)
-  ✔ Detailed log panel (collapsible)
-  ✔ Dark / Light theme toggle
-  ✔ Cancel with confirmation
-  ✔ Write-protect warning
-  ✔ Size-mismatch warning
-  ✔ About dialog
+SmartBoot Main Window — Rufus-structured UI and full workflow orchestration.
 """
 
-import os
-import tempfile
+from __future__ import annotations
 
-from PyQt5.QtCore    import Qt, QSize, QThread, pyqtSignal, QTimer
-from PyQt5.QtGui     import QIcon, QFont, QDragEnterEvent, QDropEvent, QColor, QPalette
+import os
+from typing import Dict, List, Optional
+
+from PyQt5.QtCore import Qt, QSize, QTimer
+from PyQt5.QtGui import QDragEnterEvent, QDropEvent, QFont
 from PyQt5.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLabel, QPushButton, QComboBox, QProgressBar,
-    QFileDialog, QMessageBox, QGroupBox, QFormLayout,
-    QCheckBox, QRadioButton, QButtonGroup, QSizePolicy,
-    QApplication, QSlider, QSpinBox, QLineEdit, QTextEdit,
-    QSplitter, QFrame, QTabWidget, QDialog, QDialogButtonBox,
-    QAction, QMenuBar, QStatusBar, QToolButton, QScrollArea,
+    QAction,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
 
+from core.version import __version__
+from core.boot_sector.manager import BootSectorManager
+from core.disk_formatter import DiskFormatter
+from core.image_writer import ImageWriter
+from core.iso_manager import ISOManager
+from core.models import (
+    BootSelection,
+    FileSystemType,
+    FormatOptions,
+    ISOInfo,
+    PartitionScheme,
+    TargetSystem,
+    USBDevice,
+    WindowsCustomizeOptions,
+    WindowsImageOption,
+    WriteJobOptions,
+    WriteMode,
+)
+from core.usb_manager import USBManager
+from gui.dialogs import (
+    AboutDialog,
+    ChecksumDialog,
+    LogDialog,
+    WindowsExperienceDialog,
+    WriteModeDialog,
+)
+from gui.worker import CreationWorker, DeviceRefreshWorker, IsoInspectWorker
 from resources.icons import get_icon
-
-from core.usb_manager          import USBManager
-from core.iso_manager          import ISOManager
-from core.image_writer         import ImageWriter
-from core.disk_formatter       import DiskFormatter
-from core.boot_sector.manager  import BootSectorManager
-from gui.worker                import CreationWorker, DeviceRefreshWorker, IsoLoadWorker
+from utils.logger import default_logger as logger
 
 
-# ---------------------------------------------------------------------------
-# Checksum worker
-# ---------------------------------------------------------------------------
+_CLUSTER_OPTIONS = [
+    ("Default", None),
+    ("512 bytes", 512),
+    ("1024 bytes", 1024),
+    ("2048 bytes", 2048),
+    ("4096 bytes (Default)", 4096),
+    ("8192 bytes", 8192),
+    ("16 kilobytes", 16384),
+    ("32 kilobytes", 32768),
+    ("64 kilobytes", 65536),
+]
 
-class ChecksumWorker(QThread):
-    progress = pyqtSignal(int, str)
-    result   = pyqtSignal(str, str)   # (algorithm, digest)
+_BOOT_SELECTIONS = [
+    ("Disk or ISO image (Please select)", BootSelection.ISO_OR_IMAGE),
+    ("FreeDOS", BootSelection.FREEDOS),
+    ("Non bootable", BootSelection.NON_BOOTABLE),
+    ("Syslinux 6.04", BootSelection.SYSLINUX),
+    ("GRUB 2.06", BootSelection.GRUB2),
+]
 
-    def __init__(self, iso_manager, iso_path: str, algorithm: str, parent=None):
-        super().__init__(parent)
-        self._mgr  = iso_manager
-        self._path = iso_path
-        self._algo = algorithm
-
-    def run(self) -> None:
-        def cb(pct, msg):
-            self.progress.emit(pct, msg)
-        digest = self._mgr.compute_checksum(self._path, self._algo, cb)
-        self.result.emit(self._algo, digest)
-
-
-# ---------------------------------------------------------------------------
-# About dialog
-# ---------------------------------------------------------------------------
-
-class AboutDialog(QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("About SmartBoot")
-        self.setFixedSize(400, 300)
-        layout = QVBoxLayout(self)
-
-        title = QLabel("SmartBoot")
-        title.setFont(QFont("Georgia", 22, QFont.Bold))
-        title.setAlignment(Qt.AlignCenter)
-
-        subtitle = QLabel("USB Boot Media Creator  •  v0.2.0")
-        subtitle.setAlignment(Qt.AlignCenter)
-
-        desc = QLabel(
-            "A cross-platform, Rufus-inspired tool for creating\n"
-            "bootable USB drives from ISO images.\n\n"
-            "Supports Windows, Linux, FreeDOS & generic ISOs.\n"
-            "BIOS, UEFI, and Dual boot modes.\n\n"
-            "MIT License  •  github.com/zikani/smartboot"
-        )
-        desc.setAlignment(Qt.AlignCenter)
-        desc.setWordWrap(True)
-
-        btns = QDialogButtonBox(QDialogButtonBox.Ok)
-        btns.accepted.connect(self.accept)
-
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
-        layout.addSpacing(10)
-        layout.addWidget(desc)
-        layout.addStretch()
-        layout.addWidget(btns)
-
-
-# ---------------------------------------------------------------------------
-# Main window
-# ---------------------------------------------------------------------------
 
 class MainWindow(QMainWindow):
-
-    _BOOT_TYPE_MAP  = {0: "bios", 1: "uefi", 2: "dual", 3: "freedos"}
-    _SCHEME_MAP     = {0: "MBR",  1: "GPT"}
-    _CLUSTER_SIZES  = ["Auto", "512", "1024", "2048", "4096",
-                        "8192", "16384", "32768", "65536"]
+    """Rufus-inspired main window for SmartBoot."""
 
     def __init__(self) -> None:
         super().__init__()
         self.setAcceptDrops(True)
 
-        self.resource_dir = os.path.join(tempfile.gettempdir(), "smartboot_resources")
-        os.makedirs(self.resource_dir, exist_ok=True)
-
-        # Core objects
-        self.usb_manager  = USBManager()
-        self.iso_manager  = ISOManager()
-        self.writer       = ImageWriter()
-        self.formatter    = DiskFormatter()
+        # Core managers
+        self.usb_manager = USBManager()
+        self.iso_manager = ISOManager()
+        self.formatter = DiskFormatter()
+        self.writer = ImageWriter()
         self.boot_manager = BootSectorManager()
 
         # State
-        self.devices: list         = []
-        self.selected_device: dict = {}
-        self.selected_iso: str     = ""
-        self.iso_info: dict        = {}
-        self._worker               = None
-        self._checksum_worker      = None
-        self._dark_mode            = False
+        self.devices: List[USBDevice] = []
+        self.selected_device: Optional[USBDevice] = None
+        self.selected_iso_path: str = ""
+        self.iso_info: Optional[ISOInfo] = None
+        self._dark_mode: bool = False
+        self._worker: Optional[CreationWorker] = None
+        self._refresh_worker: Optional[DeviceRefreshWorker] = None
+        self._iso_worker: Optional[IsoInspectWorker] = None
+        self._log_dialog = LogDialog(self)
 
+        self._build_menu()
         self._build_ui()
         self._apply_theme()
-        self._build_menu()
+        self._sync_boot_controls()
         self.refresh_devices()
 
-        # Auto-refresh device list every 3 seconds
-        self._refresh_timer = QTimer(self)
-        self._refresh_timer.timeout.connect(self._auto_refresh_devices)
-        self._refresh_timer.start(3000)
+        # Auto-poll device count every 4 seconds without stealing focus
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._silent_poll_devices)
+        self._poll_timer.start(4000)
 
     # ------------------------------------------------------------------
-    # Drag-and-drop
+    # Drag-and-drop ISO/IMG
     # ------------------------------------------------------------------
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
             urls = event.mimeData().urls()
-            if urls and urls[0].toLocalFile().lower().endswith(".iso"):
-                event.acceptProposedAction()
+            if urls:
+                p = urls[0].toLocalFile().lower()
+                if p.endswith(ISOManager.SUPPORTED_EXTENSIONS):
+                    event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:
         urls = event.mimeData().urls()
         if urls:
             path = urls[0].toLocalFile()
-            if path.lower().endswith(".iso"):
+            if path.lower().endswith(ISOManager.SUPPORTED_EXTENSIONS):
                 self._load_iso(path)
 
     # ------------------------------------------------------------------
-    # Menu
+    # Menu bar
     # ------------------------------------------------------------------
 
     def _build_menu(self) -> None:
         mb = self.menuBar()
-
-        # File
         file_menu = mb.addMenu("&File")
-        open_iso = QAction("&Open ISO…", self)
-        open_iso.setShortcut("Ctrl+O")
-        open_iso.triggered.connect(self._browse_iso)
-        file_menu.addAction(open_iso)
+        open_act = QAction("&Select ISO or Image…", self)
+        open_act.setShortcut("Ctrl+O")
+        open_act.triggered.connect(self._browse_iso)
+        file_menu.addAction(open_act)
 
-        recent_menu = file_menu.addMenu("&Recent ISOs")
-        self._recent_menu = recent_menu
+        self._recent_menu = file_menu.addMenu("&Recent Images")
         self._populate_recent_menu()
         file_menu.addSeparator()
 
-        quit_action = QAction("&Quit", self)
-        quit_action.setShortcut("Ctrl+Q")
-        quit_action.triggered.connect(self.close)
-        file_menu.addAction(quit_action)
+        quit_act = QAction("&Close", self)
+        quit_act.setShortcut("Ctrl+Q")
+        quit_act.triggered.connect(self.close)
+        file_menu.addAction(quit_act)
 
-        # View
+        tools_menu = mb.addMenu("&Tools")
+        ref_act = QAction("&Refresh Devices", self)
+        ref_act.setShortcut("F5")
+        ref_act.triggered.connect(self.refresh_devices)
+        tools_menu.addAction(ref_act)
+
+        hash_act = QAction("Compute &Checksums…", self)
+        hash_act.triggered.connect(self._open_checksum_dialog)
+        tools_menu.addAction(hash_act)
+
+        log_act = QAction("Show &Log Window", self)
+        log_act.setShortcut("Ctrl+L")
+        log_act.triggered.connect(self._show_log_dialog)
+        tools_menu.addAction(log_act)
+
         view_menu = mb.addMenu("&View")
-        self._theme_action = QAction("Switch to Dark Theme", self)
+        self._theme_action = QAction("Switch to &Dark Mode", self)
         self._theme_action.triggered.connect(self._toggle_theme)
         view_menu.addAction(self._theme_action)
 
-        log_action = QAction("Show &Log Panel", self)
-        log_action.setCheckable(True)
-        log_action.setChecked(False)
-        log_action.triggered.connect(self._toggle_log)
-        self._log_action = log_action
-        view_menu.addAction(log_action)
-
-        # Tools
-        tools_menu = mb.addMenu("&Tools")
-        refresh_action = QAction("&Refresh Devices", self)
-        refresh_action.setShortcut("F5")
-        refresh_action.triggered.connect(self.refresh_devices)
-        tools_menu.addAction(refresh_action)
-
-        checksum_action = QAction("Compute &Checksum…", self)
-        checksum_action.triggered.connect(self._open_checksum_tab)
-        tools_menu.addAction(checksum_action)
-
-        # Help
         help_menu = mb.addMenu("&Help")
-        about_action = QAction("&About SmartBoot", self)
-        about_action.triggered.connect(lambda: AboutDialog(self).exec_())
-        help_menu.addAction(about_action)
+        about_act = QAction("&About SmartBoot", self)
+        about_act.triggered.connect(lambda: AboutDialog(self).exec_())
+        help_menu.addAction(about_act)
 
     def _populate_recent_menu(self) -> None:
         self._recent_menu.clear()
         history = self.iso_manager.get_history()
         if not history:
-            self._recent_menu.addAction("(none)").setEnabled(False)
+            empty = QAction("(No recent images)", self)
+            empty.setEnabled(False)
+            self._recent_menu.addAction(empty)
             return
-        for entry in history[:10]:
-            path = entry.get("path", "")
-            name = entry.get("filename", os.path.basename(path))
-            action = QAction(name, self)
-            action.setToolTip(path)
-            action.triggered.connect(lambda checked, p=path: self._load_iso(p))
-            self._recent_menu.addAction(action)
+        for item in history:
+            path = item.get("path", "")
+            name = item.get("filename", os.path.basename(path))
+            act = QAction(name, self)
+            act.setToolTip(path)
+            act.triggered.connect(lambda _, p=path: self._load_iso(p))
+            self._recent_menu.addAction(act)
         self._recent_menu.addSeparator()
-        clear = QAction("Clear History", self)
-        clear.triggered.connect(self._clear_history)
-        self._recent_menu.addAction(clear)
+        clr = QAction("Clear History", self)
+        clr.triggered.connect(self._clear_history)
+        self._recent_menu.addAction(clr)
 
     def _clear_history(self) -> None:
         self.iso_manager.clear_history()
         self._populate_recent_menu()
 
     # ------------------------------------------------------------------
-    # UI construction
+    # Rufus-structured UI construction
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        self.setWindowTitle("SmartBoot — USB Boot Media Creator")
+        self.setWindowTitle(f"SmartBoot {__version__}")
         self.setWindowIcon(get_icon("app_logo", 32))
-        self.setMinimumSize(750, 700)
-        self.resize(800, 780)
+        self.setMinimumSize(460, 620)
+        self.resize(520, 730)
 
-        # Status bar
-        self._status_bar = QStatusBar()
-        self.setStatusBar(self._status_bar)
-        self._status_bar.showMessage("Ready")
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setSpacing(8)
+        root.setContentsMargins(12, 10, 12, 10)
 
-        # Central widget with splitter (main + log)
-        self._splitter = QSplitter(Qt.Vertical)
+        root.addWidget(self._build_header())
+        root.addWidget(self._build_drive_properties_group())
+        root.addWidget(self._build_format_options_group())
+        root.addWidget(self._build_status_group())
+        root.addLayout(self._build_bottom_bar())
 
-        # Main panel
-        main_widget = QWidget()
-        main_layout = QVBoxLayout(main_widget)
-        main_layout.setSpacing(8)
-        main_layout.setContentsMargins(10, 8, 10, 8)
+        self.setCentralWidget(central)
 
-        main_layout.addWidget(self._make_header())
-        main_layout.addWidget(self._make_device_group())
-        main_layout.addWidget(self._make_iso_group())
-
-        # Tab widget for Options / Checksum
-        self._tabs = QTabWidget()
-        self._tabs.addTab(self._make_options_widget(), "Options")
-        self._tabs.addTab(self._make_checksum_widget(), "Checksum")
-        self._tabs.addTab(self._make_advanced_widget(), "Advanced")
-        main_layout.addWidget(self._tabs)
-
-        main_layout.addWidget(self._make_progress_group())
-        main_layout.addLayout(self._make_button_row())
-
-        self._splitter.addWidget(main_widget)
-
-        # Log panel (hidden by default)
-        self._log_panel = self._make_log_panel()
-        self._log_panel.setVisible(False)
-        self._splitter.addWidget(self._log_panel)
-        self._splitter.setSizes([700, 0])
-
-        self.setCentralWidget(self._splitter)
-
-    def _make_header(self) -> QWidget:
+    def _build_header(self) -> QWidget:
         w = QWidget()
-        h = QHBoxLayout(w)
-        h.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout(w)
+        row.setContentsMargins(0, 0, 0, 2)
 
-        icon_lbl = QLabel()
-        icon_lbl.setPixmap(get_icon("app_logo", 32).pixmap(32, 32))
+        logo = QLabel()
+        logo.setPixmap(get_icon("app_logo", 30).pixmap(30, 30))
 
-        title_lbl = QLabel("SmartBoot")
-        title_lbl.setFont(QFont("Georgia", 18, QFont.Bold))
-        title_lbl.setObjectName("headerTitle")
+        title = QLabel(f"SmartBoot")
+        title.setObjectName("headerTitle")
+        title.setFont(QFont("Sans", 15, QFont.Bold))
 
-        tagline = QLabel("USB Boot Media Creator")
-        tagline.setFont(QFont("Segoe UI", 9))
-        tagline.setObjectName("tagline")
+        ver = QLabel(f"v{__version__}")
+        ver.setObjectName("versionBadge")
 
-        title_col = QVBoxLayout()
-        title_col.setSpacing(0)
-        title_col.addWidget(title_lbl)
-        title_col.addWidget(tagline)
-
-        h.addWidget(icon_lbl)
-        h.addSpacing(6)
-        h.addLayout(title_col)
-        h.addStretch()
+        row.addWidget(logo)
+        row.addSpacing(6)
+        row.addWidget(title)
+        row.addWidget(ver)
+        row.addStretch()
 
         self._theme_btn = QToolButton()
-        self._theme_btn.setIcon(get_icon("dark_mode", 24))
-        self._theme_btn.setIconSize(QSize(24, 24))
-        self._theme_btn.setToolTip("Toggle dark/light theme")
+        self._theme_btn.setIcon(get_icon("dark_mode", 20))
+        self._theme_btn.setIconSize(QSize(20, 20))
+        self._theme_btn.setToolTip("Toggle Dark / Light Theme")
         self._theme_btn.clicked.connect(self._toggle_theme)
-        self._theme_btn.setStyleSheet("border: none; padding: 4px;")
-        h.addWidget(self._theme_btn)
+        row.addWidget(self._theme_btn)
         return w
 
-    # ── Device group ────────────────────────────────────────────────────
-
-    def _make_device_group(self) -> QGroupBox:
-        grp = QGroupBox("① Device")
-        grp.setObjectName("sectionGroup")
+    def _build_drive_properties_group(self) -> QGroupBox:
+        grp = QGroupBox("Drive Properties")
+        grp.setObjectName("rufusGroup")
         vbox = QVBoxLayout(grp)
+        vbox.setSpacing(6)
 
-        row = QHBoxLayout()
+        # Device row
+        vbox.addWidget(QLabel("Device"))
+        dev_row = QHBoxLayout()
         self.device_combo = QComboBox()
-        self.device_combo.setMinimumWidth(400)
-        self.device_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.device_combo.currentIndexChanged.connect(self._on_device_changed)
 
-        self.refresh_btn = QPushButton("Refresh")
-        self.refresh_btn.setIcon(get_icon("refresh", 16))
-        self.refresh_btn.setFixedWidth(90)
+        self.refresh_btn = QToolButton()
+        self.refresh_btn.setIcon(get_icon("refresh", 18))
+        self.refresh_btn.setToolTip("Refresh USB Devices (F5)")
+        self.refresh_btn.setFixedSize(28, 28)
         self.refresh_btn.clicked.connect(self.refresh_devices)
 
-        row.addWidget(self.device_combo)
-        row.addWidget(self.refresh_btn)
-        vbox.addLayout(row)
-
-        self.device_info_lbl = QLabel("No device selected.")
-        self.device_info_lbl.setObjectName("infoLabel")
-        self.device_info_lbl.setWordWrap(True)
-        vbox.addWidget(self.device_info_lbl)
+        dev_row.addWidget(self.device_combo, 1)
+        dev_row.addWidget(self.refresh_btn)
+        vbox.addLayout(dev_row)
 
         self.device_warn_lbl = QLabel("")
         self.device_warn_lbl.setObjectName("warnLabel")
         self.device_warn_lbl.setWordWrap(True)
         self.device_warn_lbl.setVisible(False)
         vbox.addWidget(self.device_warn_lbl)
-        return grp
 
-    # ── ISO group ────────────────────────────────────────────────────────
+        # Boot selection row
+        vbox.addWidget(QLabel("Boot selection"))
+        boot_row = QHBoxLayout()
+        self.boot_combo = QComboBox()
+        for label, val in _BOOT_SELECTIONS:
+            self.boot_combo.addItem(label, val)
+        self.boot_combo.currentIndexChanged.connect(self._sync_boot_controls)
 
-    def _make_iso_group(self) -> QGroupBox:
-        grp = QGroupBox("② ISO Image  (drag & drop supported)")
-        grp.setObjectName("sectionGroup")
-        vbox = QVBoxLayout(grp)
+        self.select_btn = QPushButton("SELECT")
+        self.select_btn.setFixedWidth(82)
+        self.select_btn.clicked.connect(self._browse_iso)
 
-        row = QHBoxLayout()
-        self.iso_path_lbl = QLabel("No ISO selected.")
-        self.iso_path_lbl.setObjectName("infoLabel")
-        self.iso_path_lbl.setWordWrap(True)
-        self.iso_path_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.checksum_btn = QToolButton()
+        self.checksum_btn.setIcon(get_icon("checksum", 18))
+        self.checksum_btn.setToolTip("Compute image checksums (MD5, SHA1, SHA256, SHA512)")
+        self.checksum_btn.setFixedSize(28, 28)
+        self.checksum_btn.setEnabled(False)
+        self.checksum_btn.clicked.connect(self._open_checksum_dialog)
 
-        self.browse_btn = QPushButton("Browse…")
-        self.browse_btn.setIcon(get_icon("browse_folder", 16))
-        self.browse_btn.setFixedWidth(100)
-        self.browse_btn.clicked.connect(self._browse_iso)
+        boot_row.addWidget(self.boot_combo, 1)
+        boot_row.addWidget(self.select_btn)
+        boot_row.addWidget(self.checksum_btn)
+        vbox.addLayout(boot_row)
 
-        row.addWidget(self.iso_path_lbl, 1)
-        row.addWidget(self.browse_btn)
-        vbox.addLayout(row)
+        self.iso_summary_lbl = QLabel("Drag & drop an ISO/IMG file anywhere or click SELECT.")
+        self.iso_summary_lbl.setObjectName("mutedLabel")
+        self.iso_summary_lbl.setWordWrap(True)
+        vbox.addWidget(self.iso_summary_lbl)
 
-        self.iso_info_lbl = QLabel("")
-        self.iso_info_lbl.setObjectName("infoLabel")
-        self.iso_info_lbl.setWordWrap(True)
-        vbox.addWidget(self.iso_info_lbl)
+        # Dynamic Image option row (Windows ISOs)
+        self.win_opt_widget = QWidget()
+        win_opt_lay = QVBoxLayout(self.win_opt_widget)
+        win_opt_lay.setContentsMargins(0, 0, 0, 0)
+        win_opt_lay.setSpacing(3)
+        win_opt_lay.addWidget(QLabel("Image option"))
+        self.win_opt_combo = QComboBox()
+        for opt in WindowsImageOption:
+            self.win_opt_combo.addItem(opt.value, opt)
+        win_opt_lay.addWidget(self.win_opt_combo)
+        self.win_opt_widget.setVisible(False)
+        vbox.addWidget(self.win_opt_widget)
 
-        self.iso_rec_lbl = QLabel("")
-        self.iso_rec_lbl.setObjectName("recLabel")
-        self.iso_rec_lbl.setWordWrap(True)
-        self.iso_rec_lbl.setVisible(False)
-        vbox.addWidget(self.iso_rec_lbl)
-        return grp
-
-    # ── Options tab ──────────────────────────────────────────────────────
-
-    def _make_options_widget(self) -> QWidget:
-        w = QWidget()
-        form = QFormLayout(w)
-        form.setSpacing(8)
-
-        # -- Partition scheme
-        self.scheme_group = QButtonGroup(self)
-        mbr_rb = QRadioButton("MBR  (Legacy BIOS)")
-        gpt_rb = QRadioButton("GPT  (UEFI / Modern)")
-        self.scheme_group.addButton(mbr_rb, 0)
-        self.scheme_group.addButton(gpt_rb, 1)
-        mbr_rb.setChecked(True)
-        scheme_row = QHBoxLayout()
-        scheme_row.addWidget(mbr_rb)
-        scheme_row.addWidget(gpt_rb)
-        form.addRow("Partition Scheme:", scheme_row)
-
-        # -- Boot type
-        self.boot_group = QButtonGroup(self)
-        bios_rb = QRadioButton("BIOS")
-        uefi_rb = QRadioButton("UEFI")
-        dual_rb = QRadioButton("Dual (BIOS + UEFI)")
-        fdos_rb = QRadioButton("FreeDOS")
-        for bid, rb in enumerate([bios_rb, uefi_rb, dual_rb, fdos_rb]):
-            self.boot_group.addButton(rb, bid)
-        bios_rb.setChecked(True)
-
-        boot_grid = QGridLayout()
-        boot_grid.addWidget(bios_rb, 0, 0)
-        boot_grid.addWidget(uefi_rb, 0, 1)
-        boot_grid.addWidget(dual_rb, 1, 0)
-        boot_grid.addWidget(fdos_rb, 1, 1)
-        form.addRow("Boot Type:", boot_grid)
-
-        # Wire interdependency
-        for btn in self.scheme_group.buttons() + self.boot_group.buttons():
-            btn.toggled.connect(self._sync_boot_options)
-
-        # -- Filesystem
-        self.fs_combo = QComboBox()
-        self._update_fs_options()
-        form.addRow("Filesystem:", self.fs_combo)
-
-        # -- Volume label
-        self.label_edit = QLineEdit("SMARTBOOT")
-        self.label_edit.setMaxLength(32)
-        self.label_edit.setPlaceholderText("Volume label (max 11 chars for FAT32)")
-        form.addRow("Volume Label:", self.label_edit)
-
-        # -- Cluster size
-        self.cluster_combo = QComboBox()
-        self.cluster_combo.addItems(self._CLUSTER_SIZES)
-        form.addRow("Cluster Size:", self.cluster_combo)
-
-        # -- Quick format
-        self.quick_fmt_chk = QCheckBox("Quick Format  (skip zero-fill)")
-        self.quick_fmt_chk.setChecked(True)
-        form.addRow("", self.quick_fmt_chk)
-
-        return w
-
-    # ── Checksum tab ─────────────────────────────────────────────────────
-
-    def _make_checksum_widget(self) -> QWidget:
-        w = QWidget()
-        layout = QVBoxLayout(w)
-
-        algo_row = QHBoxLayout()
-        algo_row.addWidget(QLabel("Algorithm:"))
-        self.checksum_algo_combo = QComboBox()
-        self.checksum_algo_combo.addItems(["SHA256", "SHA1", "MD5"])
-        algo_row.addWidget(self.checksum_algo_combo)
-        algo_row.addStretch()
-        layout.addLayout(algo_row)
-
-        self.checksum_progress = QProgressBar()
-        self.checksum_progress.setValue(0)
-        layout.addWidget(self.checksum_progress)
-
-        self.checksum_result = QLineEdit()
-        self.checksum_result.setReadOnly(True)
-        self.checksum_result.setPlaceholderText("Computed checksum will appear here")
-        self.checksum_result.setFont(QFont("Courier New", 9))
-        layout.addWidget(self.checksum_result)
-
-        verify_row = QHBoxLayout()
-        verify_row.addWidget(QLabel("Expected:"))
-        self.checksum_expected = QLineEdit()
-        self.checksum_expected.setPlaceholderText("Paste expected checksum to verify…")
-        self.checksum_expected.setFont(QFont("Courier New", 9))
-        verify_row.addWidget(self.checksum_expected)
-        layout.addLayout(verify_row)
-
-        self.checksum_match_lbl = QLabel("")
-        self.checksum_match_lbl.setObjectName("checksumMatch")
-        layout.addWidget(self.checksum_match_lbl)
-
-        btn_row = QHBoxLayout()
-        self.compute_hash_btn = QPushButton("Compute Checksum")
-        self.compute_hash_btn.clicked.connect(self._compute_checksum)
-        self.compute_hash_btn.setEnabled(False)
-        btn_row.addWidget(self.compute_hash_btn)
-
-        self.verify_hash_btn = QPushButton("Verify")
-        self.verify_hash_btn.clicked.connect(self._verify_checksum)
-        self.verify_hash_btn.setEnabled(False)
-        btn_row.addWidget(self.verify_hash_btn)
-        btn_row.addStretch()
-        layout.addLayout(btn_row)
-        layout.addStretch()
-        return w
-
-    # ── Advanced tab ─────────────────────────────────────────────────────
-
-    def _make_advanced_widget(self) -> QWidget:
-        w = QWidget()
-        form = QFormLayout(w)
-        form.setSpacing(8)
-
-        # Direct write
-        self.direct_write_chk = QCheckBox(
-            "Direct Write  (write ISO bytes directly — skips file extraction)"
-        )
-        form.addRow("", self.direct_write_chk)
-
-        # Verify after write
-        self.verify_chk = QCheckBox("Verify written files after creation")
-        form.addRow("", self.verify_chk)
-
-        # Bad block check
-        self.bad_block_chk = QCheckBox(
-            "Bad Block Check  (read-only scan before format — slow)"
-        )
-        form.addRow("", self.bad_block_chk)
-
-        # ISO type override
-        self.iso_type_combo = QComboBox()
-        self.iso_type_combo.addItems(
-            ["Auto-detect", "Windows", "Linux", "FreeDOS", "Generic"]
-        )
-        form.addRow("ISO Type Override:", self.iso_type_combo)
-
-        # Persistence (Linux live)
-        persist_row = QHBoxLayout()
+        # Dynamic Persistent partition size row (Linux Live ISOs)
+        self.persist_widget = QWidget()
+        pers_lay = QVBoxLayout(self.persist_widget)
+        pers_lay.setContentsMargins(0, 0, 0, 0)
+        pers_lay.setSpacing(3)
+        pers_lay.addWidget(QLabel("Persistent partition size"))
+        pers_row = QHBoxLayout()
+        self.persist_slider = QSlider(Qt.Horizontal)
+        self.persist_slider.setRange(0, 32768)
+        self.persist_slider.setSingleStep(256)
         self.persist_spin = QSpinBox()
         self.persist_spin.setRange(0, 32768)
-        self.persist_spin.setValue(0)
         self.persist_spin.setSuffix(" MB")
-        self.persist_spin.setSpecialValueText("Disabled")
-        self.persist_spin.setToolTip(
-            "Create a casper-rw persistence overlay for Linux live USBs.\n"
-            "Set to 0 to disable. Requires ext4-capable system."
-        )
-        persist_row.addWidget(self.persist_spin)
-        persist_row.addWidget(QLabel("(Linux live only)"))
-        persist_row.addStretch()
-        form.addRow("Persistence:", persist_row)
+        self.persist_spin.setSpecialValueText("0 (No persistence)")
+        self.persist_slider.valueChanged.connect(self.persist_spin.setValue)
+        self.persist_spin.valueChanged.connect(self.persist_slider.setValue)
+        pers_row.addWidget(self.persist_slider, 1)
+        pers_row.addWidget(self.persist_spin)
+        pers_lay.addLayout(pers_row)
+        self.persist_widget.setVisible(False)
+        vbox.addWidget(self.persist_widget)
 
-        return w
+        # Partition scheme & Target system side-by-side (matching Rufus)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(3)
+        grid.addWidget(QLabel("Partition scheme"), 0, 0)
+        grid.addWidget(QLabel("Target system"), 0, 1)
 
-    # ── Progress group ───────────────────────────────────────────────────
+        self.scheme_combo = QComboBox()
+        self.scheme_combo.addItem("MBR", PartitionScheme.MBR)
+        self.scheme_combo.addItem("GPT", PartitionScheme.GPT)
+        self.scheme_combo.currentIndexChanged.connect(self._on_scheme_changed)
 
-    def _make_progress_group(self) -> QGroupBox:
-        grp = QGroupBox("Progress")
-        grp.setObjectName("sectionGroup")
-        vbox = QVBoxLayout(grp)
+        self.target_combo = QComboBox()
+        self.target_combo.addItem(TargetSystem.BIOS.value, TargetSystem.BIOS)
+        self.target_combo.addItem(TargetSystem.UEFI.value, TargetSystem.UEFI)
+        self.target_combo.addItem(TargetSystem.DUAL.value, TargetSystem.DUAL)
+        self.target_combo.currentIndexChanged.connect(self._on_target_changed)
 
-        # Stage indicators
-        stage_row = QHBoxLayout()
-        self._stage_labels = []
-        stages = ["Pre-flight", "Format", "Write ISO", "Boot Sector", "Verify", "Done"]
-        for i, name in enumerate(stages):
-            lbl = QLabel(name)
-            lbl.setAlignment(Qt.AlignCenter)
-            lbl.setObjectName("stageLabel")
-            lbl.setFixedHeight(22)
-            self._stage_labels.append(lbl)
-            stage_row.addWidget(lbl)
-            if i < len(stages) - 1:
-                arrow = QLabel("›")
-                arrow.setAlignment(Qt.AlignCenter)
-                arrow.setObjectName("stageArrow")
-                stage_row.addWidget(arrow)
-        vbox.addLayout(stage_row)
+        grid.addWidget(self.scheme_combo, 1, 0)
+        grid.addWidget(self.target_combo, 1, 1)
+        vbox.addLayout(grid)
 
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(True)
-        self.progress_bar.setMinimumHeight(22)
-        vbox.addWidget(self.progress_bar)
+        # Collapsible Advanced Drive Properties
+        self.adv_drive_toggle = QPushButton("▸ Show advanced drive properties")
+        self.adv_drive_toggle.setObjectName("expanderBtn")
+        self.adv_drive_toggle.setCheckable(True)
+        self.adv_drive_toggle.toggled.connect(self._toggle_adv_drive)
+        vbox.addWidget(self.adv_drive_toggle)
 
-        self.status_lbl = QLabel("Ready.")
-        self.status_lbl.setObjectName("statusLabel")
-        self.status_lbl.setWordWrap(True)
-        vbox.addWidget(self.status_lbl)
+        self.adv_drive_panel = QWidget()
+        adv_d_lay = QVBoxLayout(self.adv_drive_panel)
+        adv_d_lay.setContentsMargins(12, 2, 0, 2)
+        adv_d_lay.setSpacing(4)
+
+        self.list_hdd_chk = QCheckBox("List USB Hard Drives")
+        self.list_hdd_chk.toggled.connect(lambda _: self.refresh_devices())
+        self.fix_old_bios_chk = QCheckBox("Add fixes for old BIOSes (extra partition, align, etc.)")
+
+        bios_id_row = QHBoxLayout()
+        self.use_rufus_mbr_chk = QCheckBox("Use Rufus MBR with BIOS ID:")
+        self.use_rufus_mbr_chk.setChecked(True)
+        self.bios_id_combo = QComboBox()
+        self.bios_id_combo.addItems(["0x80 (Default)", "0x81", "0x82"])
+        bios_id_row.addWidget(self.use_rufus_mbr_chk)
+        bios_id_row.addWidget(self.bios_id_combo)
+        bios_id_row.addStretch()
+
+        adv_d_lay.addWidget(self.list_hdd_chk)
+        adv_d_lay.addWidget(self.fix_old_bios_chk)
+        adv_d_lay.addLayout(bios_id_row)
+        self.adv_drive_panel.setVisible(False)
+        vbox.addWidget(self.adv_drive_panel)
+
         return grp
 
-    # ── Button row ───────────────────────────────────────────────────────
+    def _build_format_options_group(self) -> QGroupBox:
+        grp = QGroupBox("Format Options")
+        grp.setObjectName("rufusGroup")
+        vbox = QVBoxLayout(grp)
+        vbox.setSpacing(6)
 
-    def _make_button_row(self) -> QHBoxLayout:
-        hbox = QHBoxLayout()
+        vbox.addWidget(QLabel("Volume label"))
+        self.label_edit = QLineEdit("SMARTBOOT")
+        self.label_edit.setMaxLength(32)
+        vbox.addWidget(self.label_edit)
 
-        self.log_toggle_btn = QPushButton("Log")
-        self.log_toggle_btn.setIcon(get_icon("log_panel", 16))
-        self.log_toggle_btn.setCheckable(True)
-        self.log_toggle_btn.setFixedWidth(70)
-        self.log_toggle_btn.toggled.connect(self._toggle_log)
-        hbox.addWidget(self.log_toggle_btn)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(3)
+        grid.addWidget(QLabel("File system"), 0, 0)
+        grid.addWidget(QLabel("Cluster size"), 0, 1)
 
-        hbox.addStretch()
+        self.fs_combo = QComboBox()
+        self._populate_filesystems()
 
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setIcon(get_icon("cancel", 16))
-        self.cancel_btn.setMinimumSize(110, 38)
-        self.cancel_btn.setVisible(False)
-        self.cancel_btn.clicked.connect(self._on_cancel)
-        self.cancel_btn.setObjectName("cancelBtn")
-        hbox.addWidget(self.cancel_btn)
+        self.cluster_combo = QComboBox()
+        for text, val in _CLUSTER_OPTIONS:
+            self.cluster_combo.addItem(text, val)
+
+        grid.addWidget(self.fs_combo, 1, 0)
+        grid.addWidget(self.cluster_combo, 1, 1)
+        vbox.addLayout(grid)
+
+        # Collapsible Advanced Format Options
+        self.adv_fmt_toggle = QPushButton("▸ Show advanced format options")
+        self.adv_fmt_toggle.setObjectName("expanderBtn")
+        self.adv_fmt_toggle.setCheckable(True)
+        self.adv_fmt_toggle.toggled.connect(self._toggle_adv_format)
+        vbox.addWidget(self.adv_fmt_toggle)
+
+        self.adv_fmt_panel = QWidget()
+        adv_f_lay = QVBoxLayout(self.adv_fmt_panel)
+        adv_f_lay.setContentsMargins(12, 2, 0, 2)
+        adv_f_lay.setSpacing(4)
+
+        self.quick_fmt_chk = QCheckBox("Quick format")
+        self.quick_fmt_chk.setChecked(True)
+        self.ext_label_chk = QCheckBox("Create extended label and icon files")
+        self.ext_label_chk.setChecked(True)
+        self.verify_chk = QCheckBox("Verify written files after creation")
+
+        bb_row = QHBoxLayout()
+        self.bad_block_chk = QCheckBox("Check device for bad blocks:")
+        self.bb_passes_combo = QComboBox()
+        self.bb_passes_combo.addItem("1 Pass", 1)
+        self.bb_passes_combo.addItem("2 Passes", 2)
+        self.bb_passes_combo.addItem("3 Passes", 3)
+        self.bb_passes_combo.addItem("4 Passes", 4)
+        self.bb_passes_combo.setEnabled(False)
+        self.bad_block_chk.toggled.connect(self.bb_passes_combo.setEnabled)
+        bb_row.addWidget(self.bad_block_chk)
+        bb_row.addWidget(self.bb_passes_combo)
+        bb_row.addStretch()
+
+        adv_f_lay.addWidget(self.quick_fmt_chk)
+        adv_f_lay.addWidget(self.ext_label_chk)
+        adv_f_lay.addWidget(self.verify_chk)
+        adv_f_lay.addLayout(bb_row)
+        self.adv_fmt_panel.setVisible(False)
+        vbox.addWidget(self.adv_fmt_panel)
+
+        return grp
+
+    def _build_status_group(self) -> QGroupBox:
+        grp = QGroupBox("Status")
+        grp.setObjectName("rufusGroup")
+        vbox = QVBoxLayout(grp)
+        vbox.setSpacing(5)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("READY")
+        self.progress_bar.setMinimumHeight(24)
+        vbox.addWidget(self.progress_bar)
+
+        self.status_lbl = QLabel("READY")
+        self.status_lbl.setObjectName("statusText")
+        self.status_lbl.setWordWrap(True)
+        vbox.addWidget(self.status_lbl)
+
+        return grp
+
+    def _build_bottom_bar(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(6)
+
+        self.log_btn = QToolButton()
+        self.log_btn.setIcon(get_icon("log", 18))
+        self.log_btn.setToolTip("Show Application Log (Ctrl+L)")
+        self.log_btn.setFixedSize(32, 32)
+        self.log_btn.clicked.connect(self._show_log_dialog)
+
+        self.about_btn = QToolButton()
+        self.about_btn.setIcon(get_icon("about", 18))
+        self.about_btn.setToolTip("About SmartBoot")
+        self.about_btn.setFixedSize(32, 32)
+        self.about_btn.clicked.connect(lambda: AboutDialog(self).exec_())
+
+        row.addWidget(self.log_btn)
+        row.addWidget(self.about_btn)
+        row.addStretch()
 
         self.start_btn = QPushButton("START")
-        self.start_btn.setIcon(get_icon("start", 16))
-        self.start_btn.setMinimumSize(130, 38)
+        self.start_btn.setObjectName("startBtn")
+        self.start_btn.setMinimumSize(105, 32)
         self.start_btn.setEnabled(False)
         self.start_btn.clicked.connect(self._on_start)
-        self.start_btn.setObjectName("startBtn")
-        hbox.addWidget(self.start_btn)
-        return hbox
 
-    # ── Log panel ────────────────────────────────────────────────────────
+        self.close_btn = QPushButton("CLOSE")
+        self.close_btn.setMinimumSize(90, 32)
+        self.close_btn.clicked.connect(self._on_close_or_cancel)
 
-    def _make_log_panel(self) -> QWidget:
-        w = QWidget()
-        layout = QVBoxLayout(w)
-        layout.setContentsMargins(10, 4, 10, 4)
-        hdr = QHBoxLayout()
-        log_title = QLabel("Operation Log")
-        log_title.setPixmap(get_icon("log_panel", 16).pixmap(16, 16))
-        hdr.addWidget(log_title)
-        hdr.addStretch()
-        clear_btn = QPushButton("Clear")
-        clear_btn.setFixedWidth(60)
-        clear_btn.clicked.connect(self._clear_log)
-        hdr.addWidget(clear_btn)
-        layout.addLayout(hdr)
-        self._log_edit = QTextEdit()
-        self._log_edit.setReadOnly(True)
-        self._log_edit.setFont(QFont("Courier New", 9))
-        self._log_edit.setMinimumHeight(120)
-        layout.addWidget(self._log_edit)
-        return w
+        row.addWidget(self.start_btn)
+        row.addWidget(self.close_btn)
+        return row
 
     # ------------------------------------------------------------------
     # Theme
     # ------------------------------------------------------------------
 
-    def _apply_theme(self) -> None:
-        if self._dark_mode:
-            bg      = "#1e1e2e"
-            surface = "#2a2a3e"
-            text    = "#cdd6f4"
-            accent  = "#89b4fa"
-            warn    = "#fab387"
-            ok      = "#a6e3a1"
-            border  = "#45475a"
-            prog    = "#89b4fa"
-            stage_inactive = "#313244"
-        else:
-            bg      = "#f4f4f8"
-            surface = "#ffffff"
-            text    = "#1c1c2e"
-            accent  = "#1565C0"
-            warn    = "#d84315"
-            ok      = "#2e7d32"
-            border  = "#c9c9d6"
-            prog    = "#1565C0"
-            stage_inactive = "#e0e0ec"
-
-        self.setStyleSheet(f"""
-            QMainWindow, QWidget {{
-                background-color: {bg};
-                color: {text};
-                font-family: "Segoe UI", "SF Pro Display", Ubuntu, sans-serif;
-                font-size: 10pt;
-            }}
-            QGroupBox#sectionGroup {{
-                border: 1px solid {border};
-                border-radius: 6px;
-                margin-top: 10px;
-                padding: 8px 6px 6px 6px;
-                background-color: {surface};
-            }}
-            QGroupBox#sectionGroup::title {{
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 4px;
-                color: {accent};
-                font-weight: bold;
-            }}
-            QLabel#headerTitle {{
-                color: {accent};
-                font-size: 18pt;
-                font-weight: bold;
-            }}
-            QLabel#tagline {{
-                color: {text};
-                font-size: 9pt;
-                opacity: 0.7;
-            }}
-            QLabel#infoLabel {{
-                color: {text};
-                font-size: 9pt;
-            }}
-            QLabel#warnLabel {{
-                color: {warn};
-                font-weight: bold;
-            }}
-            QLabel#recLabel {{
-                color: {ok};
-            }}
-            QLabel#statusLabel {{
-                font-size: 9pt;
-                color: {text};
-            }}
-            QLabel#stageLabel {{
-                background: {stage_inactive};
-                border-radius: 4px;
-                padding: 2px 6px;
-                font-size: 8pt;
-                color: {text};
-            }}
-            QLabel#stageLabel[active="true"] {{
-                background: {accent};
-                color: white;
-                font-weight: bold;
-            }}
-            QLabel#stageLabel[done="true"] {{
-                background: {ok};
-                color: white;
-            }}
-            QLabel#stageArrow {{
-                color: {border};
-                font-size: 14pt;
-            }}
-            QLabel#checksumMatch[ok="true"] {{
-                color: {ok};
-                font-weight: bold;
-            }}
-            QLabel#checksumMatch[ok="false"] {{
-                color: {warn};
-                font-weight: bold;
-            }}
-            QComboBox, QLineEdit, QSpinBox {{
-                background: {surface};
-                border: 1px solid {border};
-                border-radius: 4px;
-                padding: 4px 8px;
-                color: {text};
-                selection-background-color: {accent};
-            }}
-            QComboBox::drop-down {{
-                border: none;
-            }}
-            QPushButton {{
-                background: {surface};
-                border: 1px solid {border};
-                border-radius: 4px;
-                padding: 6px 14px;
-                color: {text};
-            }}
-            QPushButton:hover {{
-                background: {accent};
-                color: white;
-                border-color: {accent};
-            }}
-            QPushButton#startBtn {{
-                background: {accent};
-                color: white;
-                font-weight: bold;
-                border: none;
-                border-radius: 5px;
-                font-size: 11pt;
-            }}
-            QPushButton#startBtn:disabled {{
-                background: {border};
-                color: {text};
-            }}
-            QPushButton#startBtn:hover:!disabled {{
-                background: {'#1976D2' if not self._dark_mode else '#74c7ec'};
-            }}
-            QPushButton#cancelBtn {{
-                border-color: {warn};
-                color: {warn};
-            }}
-            QPushButton#cancelBtn:hover {{
-                background: {warn};
-                color: white;
-            }}
-            QProgressBar {{
-                border: 1px solid {border};
-                border-radius: 5px;
-                background: {stage_inactive};
-                text-align: center;
-                color: {text};
-            }}
-            QProgressBar::chunk {{
-                background: {prog};
-                border-radius: 5px;
-            }}
-            QTabWidget::pane {{
-                border: 1px solid {border};
-                border-radius: 4px;
-                background: {surface};
-            }}
-            QTabBar::tab {{
-                background: {stage_inactive};
-                color: {text};
-                padding: 6px 14px;
-                border-top-left-radius: 4px;
-                border-top-right-radius: 4px;
-                margin-right: 2px;
-            }}
-            QTabBar::tab:selected {{
-                background: {surface};
-                color: {accent};
-                font-weight: bold;
-            }}
-            QTextEdit {{
-                background: {bg};
-                color: {text};
-                border: 1px solid {border};
-                border-radius: 4px;
-                font-family: "Courier New", monospace;
-                font-size: 9pt;
-            }}
-            QMenuBar {{
-                background: {bg};
-                color: {text};
-            }}
-            QMenuBar::item:selected {{
-                background: {accent};
-                color: white;
-            }}
-            QMenu {{
-                background: {surface};
-                color: {text};
-                border: 1px solid {border};
-            }}
-            QMenu::item:selected {{
-                background: {accent};
-                color: white;
-            }}
-            QStatusBar {{
-                background: {surface};
-                color: {text};
-                border-top: 1px solid {border};
-            }}
-            QCheckBox, QRadioButton {{
-                spacing: 6px;
-            }}
-            QCheckBox::indicator, QRadioButton::indicator {{
-                width: 14px;
-                height: 14px;
-            }}
-        """)
-
     def _toggle_theme(self) -> None:
         self._dark_mode = not self._dark_mode
         self._apply_theme()
-        self._theme_btn.setIcon(get_icon("light_mode" if self._dark_mode else "dark_mode", 24))
-        if hasattr(self, "_theme_action"):
-            self._theme_action.setText(
-                "Switch to Light Theme" if self._dark_mode
-                else "Switch to Dark Theme"
+        self._theme_btn.setIcon(get_icon("light_mode" if self._dark_mode else "dark_mode", 20))
+        self._theme_action.setText(
+            "Switch to &Light Mode" if self._dark_mode else "Switch to &Dark Mode"
+        )
+
+    def _apply_theme(self) -> None:
+        if self._dark_mode:
+            bg, surf, txt, acc, border, muted, warn = (
+                "#1e1e2e", "#282839", "#e0e4f2", "#4c8bf5", "#43465a", "#a2a8bf", "#f28b82"
+            )
+        else:
+            bg, surf, txt, acc, border, muted, warn = (
+                "#f3f4f7", "#ffffff", "#1e2330", "#1565C0", "#cfd5e2", "#5c6475", "#c62828"
             )
 
+        self.setStyleSheet(
+            f"""
+            QMainWindow, QWidget {{
+                background-color: {bg};
+                color: {txt};
+                font-family: "Segoe UI", "Ubuntu", "DejaVu Sans", sans-serif;
+                font-size: 9.5pt;
+            }}
+            QGroupBox#rufusGroup {{
+                background-color: {surf};
+                border: 1px solid {border};
+                border-radius: 5px;
+                margin-top: 10px;
+                padding: 10px 8px 8px 8px;
+                font-weight: bold;
+            }}
+            QGroupBox#rufusGroup::title {{
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 5px;
+                color: {acc};
+            }}
+            QLabel#headerTitle {{
+                color: {acc};
+            }}
+            QLabel#versionBadge {{
+                color: {muted};
+                font-size: 8.5pt;
+                padding-top: 4px;
+            }}
+            QLabel#mutedLabel {{
+                color: {muted};
+                font-size: 8.5pt;
+            }}
+            QLabel#warnLabel {{
+                color: {warn};
+                font-size: 8.5pt;
+                font-weight: bold;
+            }}
+            QLabel#statusText {{
+                color: {muted};
+                font-size: 8.5pt;
+            }}
+            QPushButton#expanderBtn {{
+                border: none;
+                background: transparent;
+                text-align: left;
+                color: {acc};
+                font-weight: 600;
+                padding: 2px 0;
+            }}
+            QComboBox, QLineEdit, QSpinBox {{
+                background-color: {surf};
+                color: {txt};
+                border: 1px solid {border};
+                border-radius: 4px;
+                padding: 4px 7px;
+            }}
+            QPushButton, QToolButton {{
+                background-color: {surf};
+                color: {txt};
+                border: 1px solid {border};
+                border-radius: 4px;
+                padding: 4px 10px;
+            }}
+            QPushButton:hover, QToolButton:hover {{
+                border-color: {acc};
+            }}
+            QPushButton#startBtn {{
+                background-color: {acc};
+                color: #ffffff;
+                border: none;
+                font-weight: bold;
+            }}
+            QPushButton#startBtn:disabled {{
+                background-color: {border};
+                color: {muted};
+            }}
+            QProgressBar {{
+                border: 1px solid {border};
+                border-radius: 4px;
+                background-color: {bg};
+                text-align: center;
+                font-weight: bold;
+            }}
+            QProgressBar::chunk {{
+                background-color: #2e7d32;
+                border-radius: 3px;
+            }}
+            """
+        )
+
     # ------------------------------------------------------------------
-    # Device management
+    # Expanders & Option synchronization
+    # ------------------------------------------------------------------
+
+    def _toggle_adv_drive(self, checked: bool) -> None:
+        self.adv_drive_panel.setVisible(checked)
+        self.adv_drive_toggle.setText(
+            "▾ Hide advanced drive properties"
+            if checked
+            else "▸ Show advanced drive properties"
+        )
+
+    def _toggle_adv_format(self, checked: bool) -> None:
+        self.adv_fmt_panel.setVisible(checked)
+        self.adv_fmt_toggle.setText(
+            "▾ Hide advanced format options"
+            if checked
+            else "▸ Show advanced format options"
+        )
+
+    def _on_scheme_changed(self) -> None:
+        scheme = self.scheme_combo.currentData()
+        target = self.target_combo.currentData()
+        self.target_combo.blockSignals(True)
+        if scheme == PartitionScheme.GPT and target == TargetSystem.BIOS:
+            self._set_combo_by_data(self.target_combo, TargetSystem.UEFI)
+        self.target_combo.blockSignals(False)
+        self._populate_filesystems()
+
+    def _on_target_changed(self) -> None:
+        target = self.target_combo.currentData()
+        self.scheme_combo.blockSignals(True)
+        if target in (TargetSystem.UEFI, TargetSystem.DUAL):
+            if target == TargetSystem.UEFI:
+                self._set_combo_by_data(self.scheme_combo, PartitionScheme.GPT)
+        elif target == TargetSystem.BIOS:
+            self._set_combo_by_data(self.scheme_combo, PartitionScheme.MBR)
+        self.scheme_combo.blockSignals(False)
+        self._populate_filesystems()
+
+    def _sync_boot_controls(self) -> None:
+        boot_sel = self.boot_combo.currentData()
+        is_iso = boot_sel == BootSelection.ISO_OR_IMAGE
+        is_non_boot = boot_sel == BootSelection.NON_BOOTABLE
+
+        self.select_btn.setEnabled(is_iso)
+        self.checksum_btn.setEnabled(is_iso and bool(self.selected_iso_path))
+        self.scheme_combo.setEnabled(not is_non_boot)
+        self.target_combo.setEnabled(not is_non_boot)
+
+        if boot_sel == BootSelection.FREEDOS:
+            self._set_combo_by_data(self.scheme_combo, PartitionScheme.MBR)
+            self._set_combo_by_data(self.target_combo, TargetSystem.BIOS)
+            self.win_opt_widget.setVisible(False)
+            self.persist_widget.setVisible(False)
+            self.iso_summary_lbl.setText("FreeDOS bootable environment will be created.")
+        elif boot_sel == BootSelection.NON_BOOTABLE:
+            self.win_opt_widget.setVisible(False)
+            self.persist_widget.setVisible(False)
+            self.iso_summary_lbl.setText("Drive will be formatted without a bootloader.")
+        elif boot_sel in (BootSelection.SYSLINUX, BootSelection.GRUB2):
+            self._set_combo_by_data(self.scheme_combo, PartitionScheme.MBR)
+            self.win_opt_widget.setVisible(False)
+            self.persist_widget.setVisible(False)
+            self.iso_summary_lbl.setText(f"{self.boot_combo.currentText()} bootloader will be installed.")
+        else:
+            if not self.selected_iso_path:
+                self.iso_summary_lbl.setText("Drag & drop an ISO/IMG file anywhere or click SELECT.")
+                self.win_opt_widget.setVisible(False)
+                self.persist_widget.setVisible(False)
+
+        self._populate_filesystems()
+        self._update_start_enabled()
+
+    def _populate_filesystems(self) -> None:
+        current = self.fs_combo.currentData()
+        supported = self.formatter.get_supported_filesystems()
+        boot_sel = self.boot_combo.currentData()
+        target = self.target_combo.currentData()
+
+        if boot_sel == BootSelection.FREEDOS:
+            filtered = [fs for fs in supported if fs in (FileSystemType.FAT32, FileSystemType.LARGE_FAT32)]
+        elif target in (TargetSystem.UEFI, TargetSystem.DUAL) and boot_sel == BootSelection.ISO_OR_IMAGE:
+            filtered = [
+                fs
+                for fs in supported
+                if fs in (FileSystemType.FAT32, FileSystemType.LARGE_FAT32, FileSystemType.NTFS, FileSystemType.EXFAT)
+            ]
+        else:
+            filtered = supported
+
+        if not filtered:
+            filtered = supported
+
+        self.fs_combo.blockSignals(True)
+        self.fs_combo.clear()
+        for fs in filtered:
+            self.fs_combo.addItem(fs.value, fs)
+        if current in filtered:
+            self._set_combo_by_data(self.fs_combo, current)
+        elif FileSystemType.FAT32 in filtered:
+            self._set_combo_by_data(self.fs_combo, FileSystemType.FAT32)
+        self.fs_combo.blockSignals(False)
+
+    # ------------------------------------------------------------------
+    # Real Device Enumeration
     # ------------------------------------------------------------------
 
     def refresh_devices(self) -> None:
-        prev_name = self.selected_device.get("name", "")
+        prev_path = self.selected_device.device_path if self.selected_device else ""
+        include_hdd = self.list_hdd_chk.isChecked() if hasattr(self, "list_hdd_chk") else False
         self.device_combo.blockSignals(True)
         self.device_combo.clear()
-        self.device_combo.addItem("Refreshing...")
+        self.device_combo.addItem("Scanning USB devices…")
         self.device_combo.blockSignals(False)
 
-        self._device_refresh_worker = DeviceRefreshWorker(self.usb_manager)
-        self._device_refresh_worker.devices_loaded.connect(
-            lambda devices: self._on_devices_loaded(devices, prev_name)
+        self._refresh_worker = DeviceRefreshWorker(self.usb_manager, include_usb_hdd=include_hdd, parent=self)
+        self._refresh_worker.devices_loaded.connect(
+            lambda devs: self._on_devices_loaded(devs, prev_path)
         )
-        self._device_refresh_worker.error.connect(
-            lambda error: self._on_device_refresh_error(error)
-        )
-        self._device_refresh_worker.start()
+        self._refresh_worker.error.connect(self._on_device_error)
+        self._refresh_worker.start()
 
-    def _on_devices_loaded(self, devices: list, prev_name: str) -> None:
-        self.device_combo.blockSignals(True)
-        self.device_combo.clear()
+    def _on_devices_loaded(self, devices: List[USBDevice], prev_path: str) -> None:
         self.devices = devices
-        if not self.devices:
-            self.device_combo.addItem("No USB devices found")
-            self.selected_device = {}
-        else:
-            for dev in self.devices:
-                name = dev.get("friendly") or dev.get("name", "Unknown")
-                size = dev.get("size", "")
-                label = f"{name}  ({size})"
-                self.device_combo.addItem(label)
-            # Try to reselect previous device
-            self.selected_device = self.devices[0]
-            for i, dev in enumerate(self.devices):
-                if dev.get("name") == prev_name:
-                    self.device_combo.setCurrentIndex(i)
-                    self.selected_device = dev
-                    break
-        self.device_combo.blockSignals(False)
-        self._update_device_info()
-
-    def _on_device_refresh_error(self, error: str) -> None:
         self.device_combo.blockSignals(True)
         self.device_combo.clear()
-        self.device_combo.addItem("Error loading devices")
+        if not devices:
+            self.device_combo.addItem("No USB devices detected")
+            self.selected_device = None
+        else:
+            sel_idx = 0
+            for idx, dev in enumerate(devices):
+                self.device_combo.addItem(dev.label(), dev)
+                if dev.device_path == prev_path:
+                    sel_idx = idx
+            self.device_combo.setCurrentIndex(sel_idx)
+            self.selected_device = devices[sel_idx]
         self.device_combo.blockSignals(False)
-        QMessageBox.critical(self, "Error",
-                             f"Failed to enumerate devices:\n{error}")
-        self.selected_device = {}
-        self._update_device_info()
+        self._update_device_warning()
+        self._update_start_enabled()
 
-    def _auto_refresh_devices(self) -> None:
-        """Silent refresh — only update if device count changes."""
+    def _on_device_error(self, msg: str) -> None:
+        self.devices = []
+        self.selected_device = None
+        self.device_combo.clear()
+        self.device_combo.addItem("Unable to scan devices")
+        logger.warning(f"Device scan error: {msg}")
+        self._update_start_enabled()
+
+    def _silent_poll_devices(self) -> None:
         if self._worker and self._worker.isRunning():
             return
-        try:
-            new_devices = self.usb_manager.get_devices()
-            if len(new_devices) != len(self.devices):
-                self.refresh_devices()
-                self._log(f"Device list updated ({len(new_devices)} device(s))")
-        except Exception:
-            pass
+        include_hdd = self.list_hdd_chk.isChecked()
+        current = self.usb_manager.get_devices(include_usb_hdd=include_hdd)
+        if [d.device_path for d in current] != [d.device_path for d in self.devices]:
+            prev = self.selected_device.device_path if self.selected_device else ""
+            self._on_devices_loaded(current, prev)
 
     def _on_device_changed(self, idx: int) -> None:
-        if self.devices and 0 <= idx < len(self.devices):
+        if 0 <= idx < len(self.devices):
             self.selected_device = self.devices[idx]
         else:
-            self.selected_device = {}
-        self._update_device_info()
+            self.selected_device = None
+        self._update_device_warning()
+        self._update_start_enabled()
 
-    def _update_device_info(self) -> None:
+    def _update_device_warning(self) -> None:
         d = self.selected_device
-        if d and "error" not in d:
-            parts = [
-                f"Size: {d.get('size','?')}",
-                f"FS: {d.get('filesystem','?')}",
-            ]
-            if d.get("usb_version") and d["usb_version"] != "Unknown":
-                parts.append(d["usb_version"])
-            if d.get("drive_letter"):
-                parts.append(f"Mount: {d['drive_letter']}")
-            self.device_info_lbl.setText("  •  ".join(parts))
-
-            warn = d.get("size_warning", "")
-            if d.get("write_protected"):
-                warn = "Write-protected — remove write-protect switch before continuing"
-            if warn:
-                self.device_warn_lbl.setText(warn)
-                self.device_warn_lbl.setVisible(True)
-            else:
-                self.device_warn_lbl.setVisible(False)
-        else:
-            self.device_info_lbl.setText("No device selected.")
+        if not d:
             self.device_warn_lbl.setVisible(False)
-        self._update_start_btn()
+            return
+        warn = ""
+        if d.write_protected:
+            warn = "Write-protected media detected."
+        elif d.size_warning:
+            warn = d.size_warning
+        if warn:
+            self.device_warn_lbl.setText(warn)
+            self.device_warn_lbl.setVisible(True)
+        else:
+            self.device_warn_lbl.setVisible(False)
 
     # ------------------------------------------------------------------
-    # ISO selection
+    # ISO / Image Selection & Analysis
     # ------------------------------------------------------------------
 
     def _browse_iso(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select ISO File", "",
-            "ISO Images (*.iso);;All Files (*)"
+            self,
+            "Select ISO or Disk Image",
+            "",
+            "Disk Images (*.iso *.img *.bin *.raw);;All Files (*)",
         )
         if path:
             self._load_iso(path)
 
     def _load_iso(self, path: str) -> None:
-        if not os.path.exists(path):
-            QMessageBox.warning(self, "File Not Found",
-                                f"ISO file not found:\n{path}")
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, "File Not Found", f"Image file not found:\n{path}")
             return
-        self.selected_iso = path
-        self.iso_path_lbl.setText(os.path.basename(path))
-        self.iso_path_lbl.setToolTip(path)
-        self._status_bar.showMessage(f"Loading ISO info: {os.path.basename(path)}…")
-        self.iso_info_lbl.setText("Loading...")
-        self.iso_rec_lbl.setVisible(False)
 
-        self._iso_load_worker = IsoLoadWorker(self.iso_manager, path)
-        self._iso_load_worker.iso_loaded.connect(
-            lambda info: self._on_iso_loaded(info, path)
-        )
-        self._iso_load_worker.error.connect(
-            lambda error: self._on_iso_load_error(error)
-        )
-        self._iso_load_worker.start()
+        self._set_combo_by_data(self.boot_combo, BootSelection.ISO_OR_IMAGE)
+        self.selected_iso_path = path
+        self.checksum_btn.setEnabled(True)
+        self.iso_summary_lbl.setText(f"Inspecting {os.path.basename(path)}…")
 
-    def _on_iso_loaded(self, info: dict, path: str) -> None:
+        self._iso_worker = IsoInspectWorker(self.iso_manager, path, self)
+        self._iso_worker.iso_loaded.connect(self._on_iso_loaded)
+        self._iso_worker.error.connect(self._on_iso_error)
+        self._iso_worker.start()
+
+    def _on_iso_loaded(self, info: ISOInfo) -> None:
         self.iso_info = info
-        parts = [
-            f"Size: {info['size']}",
-            f"Type: {info.get('type','Unknown')}",
-        ]
-        if info.get("label"):
-            parts.append(f"Label: {info['label']}")
-        if info.get("is_hybrid"):
-            parts.append("Hybrid ISO")
-        if info.get("has_efi"):
-            parts.append("EFI")
-        self.iso_info_lbl.setText("  •  ".join(parts))
-
-        # Recommendations
-        recs = []
-        if info.get("recommended_scheme"):
-            recs.append(f"Scheme: {info['recommended_scheme']}")
-        if info.get("recommended_boot"):
-            recs.append(f"Boot: {info['recommended_boot'].upper()}")
-        if info.get("recommended_fs"):
-            recs.append(f"FS: {info['recommended_fs']}")
-        if info.get("persistence_capable"):
-            recs.append("Persistence supported")
-        if recs:
-            self.iso_rec_lbl.setText("Recommended: " + "  •  ".join(recs))
-            self.iso_rec_lbl.setVisible(True)
-            self._apply_recommendations(info)
-        else:
-            self.iso_rec_lbl.setVisible(False)
-
-        # Enable checksum buttons
-        self.compute_hash_btn.setEnabled(True)
-        self.verify_hash_btn.setEnabled(True)
+        self.iso_manager.add_to_history(info.path)
         self._populate_recent_menu()
-        self._log(f"ISO loaded: {os.path.basename(path)} ({info['size']}, {info.get('type','?')})")
-        self.iso_manager.add_to_history(path)
-        self._status_bar.showMessage("Ready")
-        self._update_start_btn()
 
-    def _on_iso_load_error(self, error: str) -> None:
-        self.iso_info_lbl.setText(f"Could not read ISO info: {error}")
-        self.iso_rec_lbl.setVisible(False)
-        self._status_bar.showMessage("Ready")
-        self._update_start_btn()
-
-    def _apply_recommendations(self, info: dict) -> None:
-        """Auto-select recommended options based on ISO analysis."""
-        scheme = info.get("recommended_scheme", "").upper()
-        if scheme == "GPT":
-            self.scheme_group.button(1).setChecked(True)
-        elif scheme == "MBR":
-            self.scheme_group.button(0).setChecked(True)
-
-        boot = info.get("recommended_boot", "").lower()
-        boot_map = {"bios": 0, "uefi": 1, "dual": 2, "freedos": 3}
-        if boot in boot_map:
-            self.boot_group.button(boot_map[boot]).setChecked(True)
-
-        fs = info.get("recommended_fs", "")
-        if fs:
-            idx = self.fs_combo.findText(fs, Qt.MatchFixedString)
-            if idx >= 0:
-                self.fs_combo.setCurrentIndex(idx)
-
-        # Set label from ISO
-        label = info.get("label", "")
-        if label:
-            self.label_edit.setText(label[:32])
-
-    # ------------------------------------------------------------------
-    # Options sync
-    # ------------------------------------------------------------------
-
-    def _sync_boot_options(self) -> None:
-        boot_id   = self.boot_group.checkedId()
-        scheme_id = self.scheme_group.checkedId()
-
-        if boot_id in (1, 2) and scheme_id == 0:
-            self.scheme_group.button(1).setChecked(True)
-        elif boot_id == 3 and scheme_id == 1:
-            self.scheme_group.button(0).setChecked(True)
-
-        self._update_fs_options()
-
-    def _update_fs_options(self) -> None:
-        current = self.fs_combo.currentText() if self.fs_combo.count() else "FAT32"
-        self.fs_combo.clear()
-        boot_id = self.boot_group.checkedId() if hasattr(self, "boot_group") else 0
-        all_supported = self.formatter.get_supported_filesystems()
-
-        if boot_id == 3:
-            options = [fs for fs in all_supported
-                       if fs.upper() in ("FAT", "FAT32")]
-        elif boot_id in (1, 2):
-            options = [fs for fs in all_supported
-                       if fs.upper() in ("FAT32", "NTFS", "EXFAT")]
-        else:
-            options = all_supported
-
-        options = sorted(set(options), key=str.upper)
-        self.fs_combo.addItems(options)
-        idx = self.fs_combo.findText(current, Qt.MatchFixedString)
-        if idx >= 0:
-            self.fs_combo.setCurrentIndex(idx)
-
-    def _update_start_btn(self) -> None:
-        can_start = (
-            bool(self.selected_device)
-            and "error" not in self.selected_device
-            and bool(self.selected_iso)
-            and os.path.exists(self.selected_iso)
-            and self._worker is None
+        flags = []
+        if info.is_hybrid:
+            flags.append("ISOHybrid")
+        if info.has_bios_boot:
+            flags.append("BIOS")
+        if info.has_efi_boot:
+            flags.append("UEFI")
+        if info.is_udf:
+            flags.append("UDF")
+        badge = f" [{', '.join(flags)}]" if flags else ""
+        self.iso_summary_lbl.setText(
+            f"{info.filename} • {info.size_display} • {info.os_type}{badge}"
         )
-        self.start_btn.setEnabled(can_start)
+
+        # Apply Rufus recommendations
+        self._set_combo_by_data(self.scheme_combo, info.recommended_scheme)
+        self._set_combo_by_data(self.target_combo, info.recommended_target)
+        self._populate_filesystems()
+        self._set_combo_by_data(self.fs_combo, info.recommended_fs)
+        if info.volume_label:
+            self.label_edit.setText(info.volume_label[:32])
+
+        self.win_opt_widget.setVisible(info.os_type == "Windows")
+        self.persist_widget.setVisible(info.persistence_capable)
+        if not info.persistence_capable:
+            self.persist_spin.setValue(0)
+
+        self._update_start_enabled()
+
+    def _on_iso_error(self, msg: str) -> None:
+        self.iso_info = None
+        self.iso_summary_lbl.setText(f"Could not inspect image: {msg}")
+        self._update_start_enabled()
 
     # ------------------------------------------------------------------
-    # Checksum
+    # Start / Cancel / Progress
     # ------------------------------------------------------------------
 
-    def _open_checksum_tab(self) -> None:
-        self._tabs.setCurrentIndex(1)
-
-    def _compute_checksum(self) -> None:
-        if not self.selected_iso:
+    def _update_start_enabled(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self.start_btn.setEnabled(False)
             return
-        algo = self.checksum_algo_combo.currentText().lower()
-        self.checksum_result.clear()
-        self.checksum_match_lbl.clear()
-        self.compute_hash_btn.setEnabled(False)
-        self.verify_hash_btn.setEnabled(False)
-
-        self._checksum_worker = ChecksumWorker(
-            self.iso_manager, self.selected_iso, algo, self
-        )
-        self._checksum_worker.progress.connect(
-            lambda pct, _: self.checksum_progress.setValue(pct)
-        )
-        self._checksum_worker.result.connect(self._on_checksum_done)
-        self._checksum_worker.start()
-
-    def _on_checksum_done(self, algo: str, digest: str) -> None:
-        self.checksum_result.setText(digest)
-        self.checksum_progress.setValue(100)
-        self.compute_hash_btn.setEnabled(True)
-        self.verify_hash_btn.setEnabled(True)
-        self._log(f"{algo.upper()} checksum: {digest}")
-        # Auto-verify if expected was pre-filled
-        if self.checksum_expected.text().strip():
-            self._verify_checksum()
-
-    def _verify_checksum(self) -> None:
-        computed = self.checksum_result.text().strip().lower()
-        expected = self.checksum_expected.text().strip().lower()
-        if not computed:
-            QMessageBox.information(self, "Checksum",
-                                    "Click 'Compute Checksum' first.")
-            return
-        if not expected:
-            return
-        match = computed == expected
-        self.checksum_match_lbl.setProperty("ok", str(match).lower())
-        self.checksum_match_lbl.setText(
-            "Checksum MATCHES" if match else "Checksum MISMATCH"
-        )
-        self.checksum_match_lbl.style().unpolish(self.checksum_match_lbl)
-        self.checksum_match_lbl.style().polish(self.checksum_match_lbl)
-
-    # ------------------------------------------------------------------
-    # Start / Cancel
-    # ------------------------------------------------------------------
+        boot_sel = self.boot_combo.currentData()
+        has_dev = self.selected_device is not None
+        needs_iso = boot_sel == BootSelection.ISO_OR_IMAGE
+        has_iso = bool(self.selected_iso_path and os.path.isfile(self.selected_iso_path))
+        self.start_btn.setEnabled(has_dev and (not needs_iso or has_iso))
 
     def _on_start(self) -> None:
-        d = self.selected_device
-        name = d.get("friendly") or d.get("name", "the selected device")
-        size = d.get("size", "")
-
-        # Extra confirmation: write-protect
-        if d.get("write_protected"):
+        dev = self.selected_device
+        if not dev:
+            return
+        if dev.write_protected:
             QMessageBox.warning(
-                self, "Write Protected",
-                "The selected device is write-protected.\n"
-                "Please remove the write-protect switch and refresh."
+                self, "Write Protected", "The selected device is write-protected."
             )
             return
 
-        # ISO size vs device size
-        try:
-            iso_size = os.path.getsize(self.selected_iso)
-            dev_size = d.get("size_bytes", 0)
-            if dev_size and iso_size > dev_size:
-                QMessageBox.critical(
-                    self, "Device Too Small",
-                    f"The ISO ({iso_size // (1024**3):.1f} GB) is larger than "
-                    f"the device ({dev_size // (1024**3):.1f} GB).\n"
-                    "Select a larger drive."
-                )
-                return
-        except Exception:
-            pass
+        boot_sel = self.boot_combo.currentData()
+        write_mode = WriteMode.ISO
+        win_cust = WindowsCustomizeOptions()
+
+        if boot_sel == BootSelection.ISO_OR_IMAGE and self.iso_info:
+            if self.iso_info.os_type == "Raw Image":
+                write_mode = WriteMode.DD
+            elif self.iso_info.is_hybrid:
+                dlg = WriteModeDialog(self.iso_info.filename, self)
+                if dlg.exec_() != WriteModeDialog.Accepted:
+                    return
+                write_mode = dlg.selected_mode()
+
+            if (
+                write_mode == WriteMode.ISO
+                and self.iso_info.os_type == "Windows"
+            ):
+                wue = WindowsExperienceDialog(self)
+                if wue.exec_() != WindowsExperienceDialog.Accepted:
+                    return
+                win_cust = wue.get_options()
 
         reply = QMessageBox.warning(
             self,
-            "Data Loss Warning",
-            f"ALL data on '{name}' ({size}) will be permanently erased.\n\n"
-            "This action CANNOT be undone.\n\n"
-            "Are you absolutely sure?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
+            "SmartBoot — Data Loss Warning",
+            f"WARNING: ALL DATA ON DEVICE '{dev.friendly_name}' ({dev.size_display}) "
+            f"[{dev.device_path}] WILL BE DESTROYED.\n\n"
+            "To continue with this operation, click OK. To quit click CANCEL.",
+            QMessageBox.Ok | QMessageBox.Cancel,
+            QMessageBox.Cancel,
         )
-        if reply != QMessageBox.Yes:
+        if reply != QMessageBox.Ok:
             return
 
-        options = self._collect_options()
+        job = self._collect_job_options(write_mode, win_cust)
         self._set_working(True)
-        self._reset_stage_labels()
-
         self._worker = CreationWorker(
-            formatter    = self.formatter,
-            writer       = self.writer,
-            boot_manager = self.boot_manager,
-            iso_manager  = self.iso_manager,
-            device       = self.selected_device,
-            iso_path     = self.selected_iso,
-            options      = options,
-            parent       = self,
+            formatter=self.formatter,
+            writer=self.writer,
+            boot_manager=self.boot_manager,
+            device=dev,
+            options=job,
+            parent=self,
         )
         self._worker.progress.connect(self._on_progress)
-        self._worker.finished.connect(self._on_finished)
         self._worker.stage_changed.connect(self._on_stage_changed)
+        self._worker.finished.connect(self._on_finished)
         self._worker.start()
-        self._log(f"Started: {os.path.basename(self.selected_iso)} → {name}")
 
-    def _on_cancel(self) -> None:
+    def _collect_job_options(
+        self, write_mode: WriteMode, win_cust: WindowsCustomizeOptions
+    ) -> WriteJobOptions:
+        bios_id = self.bios_id_combo.currentText().split()[0]
+        fmt = FormatOptions(
+            partition_scheme=self.scheme_combo.currentData(),
+            target_system=self.target_combo.currentData(),
+            filesystem=self.fs_combo.currentData(),
+            volume_label=self.label_edit.text().strip() or "SMARTBOOT",
+            cluster_size=self.cluster_combo.currentData(),
+            quick_format=self.quick_fmt_chk.isChecked(),
+            extended_label_icon=self.ext_label_chk.isChecked(),
+            bad_block_check=self.bad_block_chk.isChecked(),
+            bad_block_passes=int(self.bb_passes_combo.currentData() or 1),
+            fix_old_bios=self.fix_old_bios_chk.isChecked(),
+            rufus_mbr_bios_id=bios_id,
+        )
+        return WriteJobOptions(
+            boot_selection=self.boot_combo.currentData(),
+            iso_path=self.selected_iso_path,
+            write_mode=write_mode,
+            windows_image_option=self.win_opt_combo.currentData(),
+            windows_customize=win_cust,
+            persistent_size_mb=self.persist_spin.value() if self.persist_widget.isVisible() else 0,
+            verify_after_write=self.verify_chk.isChecked(),
+            format_options=fmt,
+        )
+
+    def _on_close_or_cancel(self) -> None:
         if self._worker and self._worker.isRunning():
             reply = QMessageBox.question(
-                self, "Cancel",
-                "Cancel the current operation?\n"
-                "(The drive may be left in an unusable state.)",
+                self,
+                "Cancel Operation",
+                "Cancelling now may leave the drive in an unusable state.\nCancel anyway?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
             if reply == QMessageBox.Yes:
                 self._worker.cancel()
-                self.status_lbl.setText("Cancelling… please wait.")
-                self.cancel_btn.setEnabled(False)
+                self.status_lbl.setText("Cancelling…")
+                self.close_btn.setEnabled(False)
+        else:
+            self.close()
+
+    def _set_working(self, active: bool) -> None:
+        for widget in (
+            self.device_combo,
+            self.refresh_btn,
+            self.boot_combo,
+            self.select_btn,
+            self.scheme_combo,
+            self.target_combo,
+            self.label_edit,
+            self.fs_combo,
+            self.cluster_combo,
+            self.adv_drive_panel,
+            self.adv_fmt_panel,
+        ):
+            widget.setEnabled(not active)
+        self.start_btn.setEnabled(not active)
+        self.close_btn.setText("CANCEL" if active else "CLOSE")
+        self.close_btn.setEnabled(True)
+        if active:
+            self.progress_bar.setValue(0)
+            self.progress_bar.setFormat("%p%")
+            self.status_lbl.setText("Starting…")
+
+    def _on_stage_changed(self, stage: str) -> None:
+        logger.info(f"Stage -> {stage}")
 
     def _on_progress(self, pct: int, msg: str) -> None:
         self.progress_bar.setValue(pct)
+        self.progress_bar.setFormat(f"{pct}% — {msg}")
         self.status_lbl.setText(msg)
-        self._status_bar.showMessage(f"{pct}% — {msg}")
-        self._log(f"[{pct:3d}%] {msg}")
-
-    def _on_stage_changed(self, stage: str) -> None:
-        stage_order = ["Pre-flight", "Format", "Write ISO",
-                        "Boot Sector", "Verify", "Done"]
-        try:
-            active_idx = stage_order.index(stage)
-        except ValueError:
-            return
-
-        for i, lbl in enumerate(self._stage_labels):
-            if i < active_idx:
-                lbl.setProperty("done", "true")
-                lbl.setProperty("active", "false")
-            elif i == active_idx:
-                lbl.setProperty("active", "true")
-                lbl.setProperty("done", "false")
-            else:
-                lbl.setProperty("active", "false")
-                lbl.setProperty("done", "false")
-            lbl.style().unpolish(lbl)
-            lbl.style().polish(lbl)
 
     def _on_finished(self, success: bool, msg: str) -> None:
-        self._set_working(False)
         self._worker = None
-        pct = 100 if success else self.progress_bar.value()
-        self.progress_bar.setValue(pct)
+        self._set_working(False)
+        self._update_start_enabled()
+        self.progress_bar.setValue(100 if success else 0)
+        self.progress_bar.setFormat("READY" if success else "FAILED")
         self.status_lbl.setText(msg)
-        self._status_bar.showMessage(msg)
-        self._log(f"FINISHED (success={success}): {msg}")
-
         if success:
-            # Mark all stages done
-            for lbl in self._stage_labels:
-                lbl.setProperty("done", "true")
-                lbl.setProperty("active", "false")
-                lbl.style().unpolish(lbl)
-                lbl.style().polish(lbl)
-            QMessageBox.information(self, "Success", msg)
+            QMessageBox.information(self, "SmartBoot", msg)
         else:
-            QMessageBox.warning(self, "Completed with Issues", msg)
+            QMessageBox.warning(self, "SmartBoot", msg)
 
     # ------------------------------------------------------------------
-    # Helpers
+    # Dialog helpers
     # ------------------------------------------------------------------
 
-    def _collect_options(self) -> dict:
-        scheme  = self._SCHEME_MAP.get(self.scheme_group.checkedId(), "MBR")
-        boot    = self._BOOT_TYPE_MAP.get(self.boot_group.checkedId(), "bios")
-        fs      = self.fs_combo.currentText()
-        label   = self.label_edit.text().strip() or "SMARTBOOT"
-        quick   = self.quick_fmt_chk.isChecked()
-        direct  = self.direct_write_chk.isChecked()
-        verify  = self.verify_chk.isChecked()
-        bb      = self.bad_block_chk.isChecked()
-        persist = self.persist_spin.value()
+    def _open_checksum_dialog(self) -> None:
+        if not self.selected_iso_path or not os.path.isfile(self.selected_iso_path):
+            QMessageBox.information(self, "Checksums", "Select an ISO or image file first.")
+            return
+        dlg = ChecksumDialog(self.iso_manager, self.selected_iso_path, self)
+        dlg.exec_()
 
-        cluster_raw = self.cluster_combo.currentText()
-        cluster = int(cluster_raw) if cluster_raw != "Auto" else None
+    def _show_log_dialog(self) -> None:
+        self._log_dialog.show()
+        self._log_dialog.raise_()
+        self._log_dialog.activateWindow()
 
-        iso_type = "auto"
-        raw = self.iso_type_combo.currentText().lower()
-        if raw != "auto-detect":
-            iso_type = raw
-
-        return {
-            "partition_scheme": scheme,
-            "boot_type":        boot,
-            "filesystem":       fs,
-            "label":            label,
-            "quick_format":     quick,
-            "direct_write":     direct,
-            "verify":           verify,
-            "bad_block_check":  bb,
-            "iso_type":         iso_type,
-            "cluster_size":     cluster,
-            "persistent_size_mb": persist,
-        }
-
-    def _set_working(self, working: bool) -> None:
-        self.start_btn.setVisible(not working)
-        self.cancel_btn.setVisible(working)
-        self.cancel_btn.setEnabled(working)
-        self.refresh_btn.setEnabled(not working)
-        self.browse_btn.setEnabled(not working)
-        self.device_combo.setEnabled(not working)
-        self._tabs.setEnabled(not working)
-        if working:
-            self.progress_bar.setValue(0)
-            self.status_lbl.setText("Starting…")
-        else:
-            self._update_start_btn()
-
-    def _reset_stage_labels(self) -> None:
-        for lbl in self._stage_labels:
-            lbl.setProperty("active", "false")
-            lbl.setProperty("done", "false")
-            lbl.style().unpolish(lbl)
-            lbl.style().polish(lbl)
-
-    def _toggle_log(self, checked: bool) -> None:
-        self._log_panel.setVisible(checked)
-        if checked:
-            self._splitter.setSizes([500, 200])
-        else:
-            self._splitter.setSizes([700, 0])
-        if hasattr(self, "_log_action"):
-            self._log_action.setChecked(checked)
-        if hasattr(self, "log_toggle_btn"):
-            self.log_toggle_btn.setChecked(checked)
-
-    def _log(self, message: str) -> None:
-        if hasattr(self, "_log_edit"):
-            import time
-            ts = time.strftime("%H:%M:%S")
-            self._log_edit.append(f"[{ts}] {message}")
-            # Auto-scroll
-            sb = self._log_edit.verticalScrollBar()
-            sb.setValue(sb.maximum())
-
-    def _clear_log(self) -> None:
-        if hasattr(self, "_log_edit"):
-            self._log_edit.clear()
+    @staticmethod
+    def _set_combo_by_data(combo: QComboBox, target_data) -> None:
+        for i in range(combo.count()):
+            if combo.itemData(i) == target_data:
+                combo.setCurrentIndex(i)
+                return
 
     def closeEvent(self, event) -> None:
         if self._worker and self._worker.isRunning():
-            reply = QMessageBox.question(
-                self, "Quit",
-                "An operation is in progress. Cancel and quit?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if reply != QMessageBox.Yes:
-                event.ignore()
-                return
-            self._worker.cancel()
-            self._worker.wait(8000)
-        self._refresh_timer.stop()
-        event.accept()
+            event.ignore()
+            self._on_close_or_cancel()
+            return
+        self._poll_timer.stop()
+        if self._refresh_worker and self._refresh_worker.isRunning():
+            self._refresh_worker.wait(1500)
+        if self._iso_worker and self._iso_worker.isRunning():
+            self._iso_worker.wait(1500)
+        self._log_dialog.cleanup()
+        super().closeEvent(event)

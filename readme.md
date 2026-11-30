@@ -1,210 +1,104 @@
 # SmartBoot
 
-<div align="center">
+**A cross-platform, Rufus-inspired bootable USB media creator built with Python and PyQt5.**
 
-![SmartBoot Logo](https://via.placeholder.com/128x128?text=SB)
-
-**A reliable USB bootable media creator**
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.7+](https://img.shields.io/badge/python-3.7+-blue.svg)](https://www.python.org/downloads/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/zikani/smartboot)
-
-[Features](#features) • [Downloads](#downloads) • [Installation](#installation) • [Usage](#usage) • [Documentation](#documentation) • [Contributing](#contributing)
-
-</div>
+SmartBoot mirrors the clean, proven layout and workflow of **Rufus** while supporting **Linux**, **Windows**, and **macOS** from a unified codebase. It performs real binary ISO9660 / El Torito / Hybrid / UDF inspection, streaming multi-hash checksum verification, MBR & GPT partitioning, ISO & DD imaging, Windows User Experience customization, Linux live persistence, and non-destructive bad-block scanning.
 
 ---
 
-SmartBoot is a cross-platform utility that helps you create bootable USB drives from ISO images. It provides a simple, reliable interface for creating bootable media for Windows, Linux, and other operating systems.
+## Key Features
 
-## Features
+### Rufus-Structured UI
+- **Drive Properties**:
+  - Real-time USB device detection (`lsblk` + `sysfs` on Linux, PowerShell `Get-Disk` on Windows, `diskutil` on macOS) — zero dummy or simulated devices.
+  - **Boot selection**: *Disk or ISO image*, *FreeDOS*, *Non bootable*, *Syslinux 6.04*, and *GRUB 2.06*, with drag-and-drop and recent image history.
+  - **Dynamic contextual rows**:
+    - *Image option* (*Standard Windows installation* / *Windows To Go*) when a Windows ISO is loaded.
+    - *Persistent partition size* slider (`casper-rw` ext4 partition) when a persistence-capable Linux Live ISO is loaded.
+  - **Partition scheme & Target system**: `MBR` / `GPT` synced automatically with `BIOS (or UEFI-CSM)`, `UEFI (non CSM)`, and `BIOS or UEFI (Dual)`.
+  - **Advanced drive properties** expander: *List USB Hard Drives*, *Add fixes for old BIOSes*, and *Use Rufus MBR with BIOS ID* (`0x80`–`0x82`).
+- **Format Options**:
+  - *Volume label* auto-populated from the ISO Primary Volume Descriptor and sanitized per filesystem.
+  - *File system* (`FAT32`, `Large FAT32`, `NTFS`, `exFAT`, `UDF`, `ext4`/`ext3`/`ext2`, `APFS`/`HFS+`) and *Cluster size* (`Default` through `64 KB`).
+  - **Advanced format options** expander: *Quick format*, *Create extended label and icon files* (`autorun.inf` + `SmartBoot.ico`), *Verify written files*, and *Check device for bad blocks* (`1–4 Passes`).
+- **Rufus Dialogs**:
+  - **ISOHybrid Mode Prompt**: Lets you choose between *ISO Image mode (Recommended)* and *DD Image mode*.
+  - **Windows User Experience**: Generates `autounattend.xml` to bypass 4GB+ RAM / TPM 2.0 / Secure Boot checks, remove online Microsoft account requirements, disable telemetry & BitLocker auto-encryption, and create a local administrator account.
+  - **Checksums (`#`)**: Single-pass streaming **MD5**, **SHA1**, **SHA256**, and **SHA512** computation with copy buttons and expected-hash verification.
+  - **Live Application Log**: Real-time log viewer with Save, Copy, and Clear controls.
 
-- **Cross-Platform Support** - Works on Windows, Linux, and macOS
-- **Multiple ISO Types** - Supports Windows, Linux, FreeDOS, and generic bootable ISOs
-- **Flexible Partitioning** - MBR and GPT partition schemes
-- **Multiple Boot Modes** - BIOS, UEFI, Dual (BIOS+UEFI), and FreeDOS boot support
-- **Various Filesystems** - FAT32, NTFS, exFAT, UDF, ReFS, ext2/3/4, APFS, HFS+
-- **Direct Write Mode** - Fast dd-like writing for large ISOs
-- **Automatic Detection** - Auto-detects ISO type and USB devices
-- **Progress Tracking** - Real-time progress updates during creation
-- **Logging** - Comprehensive logging for troubleshooting
+---
 
-## Downloads
+## Project Structure
 
-### Source Code
-```bash
-git clone https://github.com/zikani/smartboot.git
+```text
+smartboot/
+├── main.py                       # CLI / PyQt5 entry point
+├── package.json                  # noVNC dev/start/build scripts for web preview
+├── server.mjs                    # Xvfb + Openbox + x11vnc + noVNC supervisor
+├── requirements.txt              # Python dependencies (PyQt5>=5.15.0)
+├── core/
+│   ├── models.py                 # Typed dataclasses & Rufus workflow enums
+│   ├── usb_manager.py            # Real OS-level USB block device enumeration
+│   ├── iso_manager.py            # Binary ISO9660/El Torito/Hybrid parser, extractor & hash engine
+│   ├── disk_formatter.py         # Partitioning, mkfs/diskpart/diskutil, bad-block scan, autorun
+│   ├── image_writer.py           # DD raw writer, multi-backend ISO extractor, autounattend.xml
+│   └── boot_sector/
+│       ├── base.py               # MBR bootstrap builder & PE/COFF UEFI validator
+│       ├── linux.py              # Syslinux, GRUB2 & MBR/EFI backend
+│       ├── windows.py            # bootsect.exe & EFI backend
+│       ├── macos.py              # bless & MBR/EFI backend
+│       └── manager.py            # Cross-platform BootSectorManager dispatcher
+├── gui/
+│   ├── main_window.py            # Rufus-structured PyQt5 main window
+│   ├── dialogs.py                # Checksums, WriteMode, WindowsExperience, Log, About
+│   └── worker.py                 # Non-blocking QThread workers
+├── resources/
+│   └── icons.py                  # Vector SVG icon renderer
+├── utils/
+│   └── logger.py                 # Rotating file + GUI callback logger
+├── tests/                        # Unit test suite (binary ISO, DD, formatter, GUI)
+└── docs/                         # Detailed architecture, usage, installation & FAQ docs
 ```
 
-### Requirements
-- Python 3.7 or higher
-- PyQt5 >= 5.15.0
+---
 
-See [Installation Guide](docs/installation.md) for detailed installation instructions.
+## Quick Start
 
-## Installation
-
-### Quick Install
+### Desktop (Linux / Windows / macOS)
 
 ```bash
-# Clone the repository
-git clone https://github.com/zikani/smartboot.git
-cd smartboot
-
-# Create virtual environment (recommended)
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-
-# Install dependencies
 pip install -r requirements.txt
-
-# Run the application
-python main.py
+python3 main.py
 ```
 
-### Platform-Specific Installation
+### Headless Container via noVNC (Port 3000)
 
-For detailed installation instructions for your platform, see:
-- [Windows Installation](docs/installation.md#windows)
-- [Linux Installation](docs/installation.md#linux)
-- [macOS Installation](docs/installation.md#macos)
+```bash
+npm run dev
+```
 
-## Usage
+`server.mjs` launches `Xvfb :99`, `openbox`, `x11vnc`, `python3 main.py`, and `websockify` serving `/usr/share/novnc` on `0.0.0.0:3000`.
 
-### Quick Start
+### Running Tests
 
-1. **Launch SmartBoot**
-   ```bash
-   python main.py
-   ```
+```bash
+python3 -m unittest discover -s tests -v
+```
 
-2. **Select USB Device**
-   - Choose your USB drive from the device dropdown
-   - Click "Refresh" if your device doesn't appear
-
-3. **Select ISO Image**
-   - Click "Browse" to select your ISO file
-   - SmartBoot will auto-detect the ISO type
-
-4. **Configure Options**
-   - Partition scheme: MBR or GPT
-   - Boot type: BIOS, UEFI, Dual, or FreeDOS
-   - Filesystem: FAT32, NTFS, exFAT, etc.
-   - Enable "Quick Format" for faster formatting
-
-5. **Create Bootable USB**
-   - Click "Start" to begin
-   - Wait for the process to complete
-   - Safely remove the USB drive
-
-### Supported ISO Types
-
-| Type | Examples | Notes |
-|------|----------|-------|
-| Windows | Windows 7/8/10/11, Server | Supports both BIOS and UEFI |
-| Linux | Ubuntu, Debian, Fedora, Arch | Most distributions supported |
-| FreeDOS | FreeDOS ISOs | BIOS boot only |
-| Generic | Other bootable ISOs | May require manual configuration |
-
-For detailed usage instructions, see the [User Guide](docs/usage.md).
+---
 
 ## Documentation
 
-- [Installation Guide](docs/installation.md) - Detailed installation instructions
-- [User Guide](docs/usage.md) - Complete usage documentation
-- [FAQ](docs/faq.md) - Frequently asked questions
-- [Architecture](docs/architecture.md) - System architecture and design
-- [Changelog](docs/changelog.md) - Version history and changes
-- [Contributing](docs/contributing.md) - How to contribute to SmartBoot
-
-## Screenshots
-
-*Screenshots coming soon*
-
-## System Requirements
-
-### Minimum Requirements
-- **OS**: Windows 7+, Linux (Ubuntu 18.04+), macOS 10.14+
-- **RAM**: 512 MB
-- **Disk Space**: 100 MB for application
-- **USB Drive**: At least 4 GB (8 GB recommended for Windows ISOs)
-
-### Recommended Requirements
-- **OS**: Windows 10+, Linux (Ubuntu 20.04+), macOS 11+
-- **RAM**: 1 GB
-- **USB Drive**: USB 3.0+ for faster writes
-
-## Comparison
-
-| Feature | SmartBoot | Rufus | Etcher |
-|---------|-----------|-------|--------|
-| Cross-Platform | ✅ Windows, Linux, macOS | ❌ Windows only | ✅ Windows, Linux, macOS |
-| GUI | ✅ PyQt5 | ✅ Native | ✅ Electron |
-| ISO Type Detection | ✅ Auto | ✅ Auto | ❌ Manual |
-| Multiple Boot Modes | ✅ BIOS/UEFI/Dual | ✅ BIOS/UEFI | ❌ None |
-| Direct Write Mode | ✅ Yes | ✅ Yes | ❌ No |
-| Verification | ❌ Planned | ✅ Yes | ✅ Yes |
-| Open Source | ✅ MIT | ✅ GPL | ✅ Apache 2.0 |
-
-## Known Issues
-
-See [GitHub Issues](https://github.com/zikani/smartboot/issues) for current known issues and to report new ones.
-
-## Contributing
-
-Contributions are welcome! Please see the [Contributing Guide](docs/contributing.md) for details on:
-- Code contributions
-- Bug reports
-- Feature requests
-- Documentation improvements
-
-## Roadmap
-
-### Version 0.2.0 (Planned)
-- Command-line interface
-- Multi-boot USB support
-- ISO verification (checksums)
-- Written data verification
-- Configuration profiles
-
-### Version 0.3.0 (Planned)
-- Persistent storage for Linux live USBs
-- Windows To Go support
-- Plugin system
-- Internationalization (i18n)
-- Standalone executable builds
-
-## License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## Acknowledgments
-
-- [PyQt5](https://www.riverbankcomputing.com/software/pyqt/intro) for the excellent GUI framework
-- [Python](https://www.python.org/) for the programming language
-- [Rufus](https://rufus.ie/) for inspiration and reference
-- The open-source community for various tools and libraries
-
-## Support
-
-- [Documentation](docs/)
-- [Report Issues](https://github.com/zikani/smartboot/issues)
-- [Discussions](https://github.com/zikani/smartboot/discussions)
-- Email: support@smartboot.dev
-
-## Donate
-
-If you find SmartBoot useful, consider supporting the project:
-- [GitHub Sponsors](https://github.com/sponsors/zikani)
-- [PayPal](https://paypal.me/smartboot)
+- [Architecture Guide](docs/architecture.md)
+- [User Guide](docs/usage.md)
+- [Installation Guide](docs/installation.md)
+- [FAQ](docs/faq.md)
+- [Changelog](docs/changelog.md)
+- [Contributing](docs/contributing.md)
 
 ---
 
-<div align="center">
+## License
 
-**[⬆ Back to Top](#smartboot)**
-
-Made with ❤️ by the SmartBoot team
-
-</div>
+MIT License.

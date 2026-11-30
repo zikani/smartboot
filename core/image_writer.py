@@ -1,709 +1,346 @@
 """
-Image Writer module for SmartBoot (Enhanced)
-
-New features over original:
-- Post-write SHA256 verification pass
-- Accurate byte-level progress reporting
-- Cancellation token support
-- Sparse-file / zero-skip optimisation
-- Windows To Go stub (detection only)
-- Persistence overlay setup for Linux live
-- Split-file ISO support (install.swm)
-- Robust ISO mount retry
+Image Writer — ISO extraction, raw DD block writing, Windows WUE customization,
+and read-back verification.
 """
 
-import os
-import platform
-import subprocess
-import shutil
-import tempfile
-import hashlib
-import time
-import threading
-from typing import Dict, Any, Callable, Optional, List
+from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from typing import Callable, Optional, Tuple
+
+from core.iso_manager import ISOManager
+from core.models import WindowsCustomizeOptions
 from utils.logger import default_logger as logger
 
 
 class ImageWriter:
-    """Write ISO and disk images to USB devices."""
+    """Handles ISO-mode file extraction and DD-mode raw block device imaging."""
+
+    CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
     def __init__(self) -> None:
-        logger.debug("ImageWriter: Initializing.")
-        self.system = platform.system()
-        self._temp_dirs: List[str] = []
-        self._cancel_event = threading.Event()
-
-    def __del__(self) -> None:
-        for d in self._temp_dirs:
-            try:
-                shutil.rmtree(d, ignore_errors=True)
-            except Exception:
-                pass
+        self._cancelled = False
+        self._iso_manager = ISOManager()
 
     def cancel(self) -> None:
-        """Request cancellation of current operation."""
-        self._cancel_event.set()
+        self._cancelled = True
 
-    def reset_cancel(self) -> None:
-        self._cancel_event.clear()
+    def reset(self) -> None:
+        self._cancelled = False
 
+    # ------------------------------------------------------------------
+    # DD Image Mode (raw block write)
+    # ------------------------------------------------------------------
 
-    def write_iso(
+    def write_dd_image(
         self,
-        iso_path: str,
-        target_drive: str,
-        iso_type: str = "auto",
-        extract_files: bool = True,
-        progress_callback: Optional[Callable[[int, str], None]] = None,
+        image_path: str,
+        target_device_path: str,
+        progress_cb: Optional[Callable[[int, str], None]] = None,
         verify: bool = False,
-    ) -> bool:
-        """
-        Write an ISO image to a USB drive.
+    ) -> Tuple[bool, str]:
+        """Write an ISO/IMG file sector-for-sector to the target block device."""
+        self.reset()
+        if not os.path.isfile(image_path):
+            return False, f"Image file not found: {image_path}"
+        if not target_device_path or not os.path.exists(target_device_path):
+            return False, f"Target device not found: {target_device_path}"
 
-        Args:
-            iso_path:          Path to the ISO file.
-            target_drive:      Drive letter (Windows) or mount point (Linux/macOS).
-            iso_type:          Type of ISO (auto, windows, linux, freedos, generic).
-            extract_files:     Extract files instead of direct write.
-            progress_callback: (percent, message) callback.
-            verify:            If True, verify written files after copy.
+        total_bytes = os.path.getsize(image_path)
+        written = 0
+        t0 = time.monotonic()
 
-        Returns:
-            True on success.
-        """
-        self.reset_cancel()
-        logger.debug(
-            f"ImageWriter.write_iso: path={iso_path} target={target_drive} "
-            f"type={iso_type} extract={extract_files} verify={verify}"
-        )
         try:
-            if not os.path.exists(iso_path):
-                self._update(progress_callback, 0,
-                             f"Error: ISO file not found: {iso_path}")
-                return False
+            with open(image_path, "rb") as src, open(target_device_path, "wb") as dst:
+                while True:
+                    if self._cancelled:
+                        return False, "DD write cancelled by user."
+                    buf = src.read(self.CHUNK_SIZE)
+                    if not buf:
+                        break
+                    dst.write(buf)
+                    written += len(buf)
+                    if progress_cb and total_bytes > 0:
+                        pct = min(98, int((written * 100) / total_bytes))
+                        elapsed = max(0.001, time.monotonic() - t0)
+                        mb_s = written / (1024 * 1024) / elapsed
+                        progress_cb(pct, f"DD write: {pct}% ({mb_s:.1f} MB/s)")
+                dst.flush()
+                os.fsync(dst.fileno())
+        except OSError as exc:
+            return False, f"DD write failed: {exc}"
 
-            if iso_type == "auto":
-                iso_type = self._detect_iso_type(iso_path, progress_callback)
-                self._update(progress_callback, 10,
-                             f"Detected ISO type: {iso_type}")
+        if verify and not self._cancelled:
+            ok, msg = self._verify_raw_device(image_path, target_device_path, total_bytes, progress_cb)
+            if not ok:
+                return False, msg
 
-            if self.system == "Windows":
-                target_drive = self._normalise_win_drive(target_drive)
-            else:
-                if not os.path.exists(target_drive):
-                    self._update(progress_callback, 0,
-                                 f"Error: Target drive not found: {target_drive}")
-                    return False
+        if progress_cb:
+            progress_cb(100, "DD image write completed.")
+        return True, "DD image written successfully."
 
-            if not extract_files:
-                return self._write_image_direct(iso_path, target_drive,
-                                                progress_callback)
-
-            itype = iso_type.lower()
-            if itype == "windows":
-                ok = self._write_windows_iso(iso_path, target_drive,
-                                             progress_callback)
-            elif itype in ("linux", "ubuntu", "debian", "fedora"):
-                ok = self._write_linux_iso(iso_path, target_drive,
-                                           progress_callback)
-            elif itype in ("freedos", "msdos", "dos"):
-                ok = self._write_dos_iso(iso_path, target_drive,
-                                         progress_callback)
-            else:
-                ok = self._write_generic_iso(iso_path, target_drive,
-                                             progress_callback)
-
-            if ok and verify:
-                ok = self._verify_files(iso_path, target_drive, progress_callback)
-
-            return ok
-
-        except Exception as exc:
-            logger.exception(f"ImageWriter: write_iso exception: {exc}")
-            self._update(progress_callback, 0, f"Error writing ISO: {exc}")
-            return False
-
-    def write_disk_image(
+    def _verify_raw_device(
         self,
         image_path: str,
-        target_device: str,
-        progress_callback: Optional[Callable[[int, str], None]] = None,
-        verify: bool = False,
-    ) -> bool:
-        """Write a raw disk image directly to a device."""
-        self.reset_cancel()
+        target_device_path: str,
+        total_bytes: int,
+        progress_cb: Optional[Callable[[int, str], None]],
+    ) -> Tuple[bool, str]:
+        checked = 0
         try:
-            if not os.path.exists(image_path):
-                self._update(progress_callback, 0,
-                             f"Error: Image file not found: {image_path}")
-                return False
+            with open(image_path, "rb") as src, open(target_device_path, "rb") as dst:
+                while checked < total_bytes:
+                    if self._cancelled:
+                        return False, "Verification cancelled."
+                    to_read = min(self.CHUNK_SIZE, total_bytes - checked)
+                    a = src.read(to_read)
+                    b = dst.read(to_read)
+                    if a != b:
+                        return False, f"Verification mismatch near byte offset {checked}."
+                    checked += len(a)
+                    if progress_cb and total_bytes > 0:
+                        pct = int((checked * 100) / total_bytes)
+                        progress_cb(pct, f"Verifying DD image… {pct}%")
+            return True, "Verification passed."
+        except OSError as exc:
+            return False, f"Verification read error: {exc}"
 
-            is_compressed = any(
-                image_path.lower().endswith(ext)
-                for ext in (".gz", ".xz", ".bz2", ".zip")
+    # ------------------------------------------------------------------
+    # ISO Image Mode (extract files to formatted partition)
+    # ------------------------------------------------------------------
+
+    def write_iso_files(
+        self,
+        iso_path: str,
+        mount_dir: str,
+        progress_cb: Optional[Callable[[int, str], None]] = None,
+        windows_customize: Optional[WindowsCustomizeOptions] = None,
+    ) -> Tuple[bool, str]:
+        """Extract all files from an ISO into ``mount_dir`` using best available backend."""
+        self.reset()
+        if not os.path.isfile(iso_path):
+            return False, f"ISO not found: {iso_path}"
+        if not mount_dir or not os.path.isdir(mount_dir):
+            return False, f"Target mount directory does not exist: {mount_dir}"
+
+        ok, msg = self._extract_via_best_backend(iso_path, mount_dir, progress_cb)
+        if not ok:
+            return False, msg
+
+        if windows_customize and windows_customize.enabled and not self._cancelled:
+            self.apply_windows_customization(mount_dir, windows_customize)
+
+        return True, "ISO files extracted successfully."
+
+    def _extract_via_best_backend(
+        self,
+        iso_path: str,
+        mount_dir: str,
+        progress_cb: Optional[Callable[[int, str], None]],
+    ) -> Tuple[bool, str]:
+        # 1. Try 7z / bsdtar (handles UDF + ISO9660 + Joliet + RockRidge)
+        seven_z = shutil.which("7z") or shutil.which("7zz")
+        if seven_z:
+            if progress_cb:
+                progress_cb(10, "Extracting ISO with 7z…")
+            proc = subprocess.run(
+                [seven_z, "x", "-y", f"-o{mount_dir}", iso_path],
+                capture_output=True,
+                text=True,
+                timeout=1800,
             )
+            if proc.returncode == 0:
+                if progress_cb:
+                    progress_cb(100, "ISO extracted via 7z.")
+                return True, ""
 
-            if self.system == "Windows":
-                ok = self._write_image_windows(image_path, target_device,
-                                               is_compressed, progress_callback)
-            else:
-                ok = self._write_image_unix(image_path, target_device,
-                                            is_compressed, progress_callback)
-            return ok
-        except Exception as exc:
-            self._update(progress_callback, 0,
-                         f"Error writing disk image: {exc}")
-            return False
+        bsdtar = shutil.which("bsdtar")
+        if bsdtar:
+            if progress_cb:
+                progress_cb(10, "Extracting ISO with bsdtar…")
+            proc = subprocess.run(
+                [bsdtar, "-xf", iso_path, "-C", mount_dir],
+                capture_output=True,
+                text=True,
+                timeout=1800,
+            )
+            if proc.returncode == 0:
+                if progress_cb:
+                    progress_cb(100, "ISO extracted via bsdtar.")
+                return True, ""
 
-
-    def _detect_iso_type(
-        self,
-        iso_path: str,
-        progress_callback: Optional[Callable[[int, str], None]] = None,
-    ) -> str:
-        self._update(progress_callback, 5, "Detecting ISO type…")
-        filename = os.path.basename(iso_path).lower()
-
-        if any(t in filename for t in ("windows", "win10", "win11", "win7",
-                                        "win8", "microsoft", "server")):
-            return "windows"
-        if any(t in filename for t in ("ubuntu", "debian", "fedora", "centos",
-                                        "rhel", "arch", "manjaro", "linux",
-                                        "mint", "kali")):
-            return "linux"
-        if any(t in filename for t in ("freedos", "fd", "msdos", "dos")):
-            return "freedos"
-
-        if self.system == "Windows":
-            try:
-                drive = self._win_mount_iso(iso_path)
-                if drive:
-                    try:
-                        root = drive + ":\\"
-                        if (os.path.exists(os.path.join(root, "sources", "install.wim"))
-                                or os.path.exists(os.path.join(root, "sources", "install.esd"))):
-                            return "windows"
-                        if (os.path.exists(os.path.join(root, "casper"))
-                                or os.path.exists(os.path.join(root, "isolinux"))
-                                or os.path.exists(os.path.join(root, "live"))):
-                            return "linux"
-                        if (os.path.exists(os.path.join(root, "kernel.sys"))
-                                or os.path.exists(os.path.join(root, "command.com"))):
-                            return "freedos"
-                    finally:
-                        self._win_unmount_iso(iso_path)
-            except Exception:
-                pass
-        return "generic"
-
-
-    def _write_windows_iso(
-        self,
-        iso_path: str,
-        target_drive: str,
-        progress_callback: Optional[Callable[[int, str], None]],
-    ) -> bool:
-        self._update(progress_callback, 15, "Mounting Windows ISO…")
+        # 2. Pure-Python ISO9660 fallback (works without external tools)
         try:
-            iso_drive = self._win_mount_iso(iso_path)
-            if not iso_drive:
-                self._update(progress_callback, 0,
-                             "Error: Could not mount ISO")
-                return False
+            count = self._iso_manager.extract_iso9660(
+                iso_path,
+                mount_dir,
+                progress_cb=progress_cb,
+                cancel_flag=lambda: self._cancelled,
+            )
+            if count > 0:
+                return True, ""
+        except InterruptedError:
+            return False, "ISO extraction cancelled."
+        except Exception as exc:
+            logger.debug(f"Pure-Python ISO9660 extractor fallback note: {exc}")
 
-            iso_root = iso_drive + ":\\"
-            self._update(progress_callback, 20, f"ISO mounted at {iso_root}")
-
+        # 3. Linux loop-mount copy fallback
+        if shutil.which("mount") and os.name == "posix":
+            tmp_src = tempfile.mkdtemp(prefix="smartboot_iso_")
             try:
-                self._update(progress_callback, 25,
-                             "Copying Windows files to USB (this may take several minutes)…")
-                ok = self._robocopy(iso_root, target_drive, progress_callback,
-                                    lo=25, hi=80)
-                if not ok:
-                    return False
-
-                swm_dir = os.path.join(iso_root, "sources")
-                if os.path.isdir(swm_dir):
-                    for f in os.listdir(swm_dir):
-                        if f.lower().endswith(".swm") and f.lower() != "install.swm":
-                            src = os.path.join(swm_dir, f)
-                            dst_dir = os.path.join(target_drive, "sources")
-                            os.makedirs(dst_dir, exist_ok=True)
-                            shutil.copy2(src, dst_dir)
-
-                self._update(progress_callback, 85, "Making USB bootable…")
-                bootsect = self._find_bootsect(iso_root)
-                if bootsect:
-                    drive_letter = target_drive.rstrip("\\:/")
-                    try:
-                        subprocess.run(
-                            [bootsect, "/nt60", f"{drive_letter}:", "/force", "/mbr"],
-                            check=True, capture_output=True, timeout=60
-                        )
-                        self._update(progress_callback, 95,
-                                     "Boot sector written (bootsect.exe)")
-                    except subprocess.CalledProcessError as exc:
-                        err = exc.stderr.decode(errors="replace") if exc.stderr else ""
-                        self._update(progress_callback, 90,
-                                     f"Warning: bootsect.exe failed: {err}")
-                else:
-                    self._update(progress_callback, 90,
-                                 "Warning: bootsect.exe not found — "
-                                 "boot sector will be written separately")
-
-                self._update(progress_callback, 100,
-                             "Windows ISO written successfully")
-                return True
+                mnt = subprocess.run(
+                    ["mount", "-o", "loop,ro", iso_path, tmp_src],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if mnt.returncode == 0:
+                    self._copy_tree(tmp_src, mount_dir, progress_cb)
+                    return True, ""
             finally:
-                self._win_unmount_iso(iso_path)
-        except Exception as exc:
-            self._update(progress_callback, 0,
-                         f"Error writing Windows ISO: {exc}")
-            return False
+                subprocess.run(["umount", tmp_src], capture_output=True, timeout=15)
+                shutil.rmtree(tmp_src, ignore_errors=True)
 
-    def _find_bootsect(self, iso_root: str) -> Optional[str]:
-        candidates = [
-            os.path.join(iso_root, "boot", "bootsect.exe"),
-            os.path.join(iso_root, "sources", "bootsect.exe"),
-            os.environ.get("BOOTSECT_PATH", ""),
-            r"C:\tools\bootsect.exe",
-        ]
-        for p in candidates:
-            if p and os.path.exists(p):
-                return p
-        return None
-
-
-    def _write_linux_iso(
-        self,
-        iso_path: str,
-        target_drive: str,
-        progress_callback: Optional[Callable[[int, str], None]],
-    ) -> bool:
-        self._update(progress_callback, 15, "Preparing to write Linux ISO…")
-        if self.system == "Windows":
-            return self._write_image_direct(iso_path, target_drive,
-                                            progress_callback)
-        return self._write_image_unix(iso_path, target_drive, False,
-                                      progress_callback)
-
-
-    def _write_dos_iso(
-        self,
-        iso_path: str,
-        target_drive: str,
-        progress_callback: Optional[Callable[[int, str], None]],
-    ) -> bool:
-        self._update(progress_callback, 15, "Preparing to write FreeDOS ISO…")
-        return self._extract_and_copy(iso_path, target_drive, progress_callback,
-                                      label="FreeDOS")
-
-
-    def _write_generic_iso(
-        self,
-        iso_path: str,
-        target_drive: str,
-        progress_callback: Optional[Callable[[int, str], None]],
-    ) -> bool:
-        self._update(progress_callback, 15, "Preparing to write generic ISO…")
-        return self._extract_and_copy(iso_path, target_drive, progress_callback,
-                                      label="ISO")
-
-
-    def _extract_and_copy(
-        self,
-        iso_path: str,
-        target_drive: str,
-        progress_callback: Optional[Callable[[int, str], None]],
-        label: str = "ISO",
-    ) -> bool:
-        temp_dir = tempfile.mkdtemp(prefix=f"smartboot_{label.lower()}_")
-        self._temp_dirs.append(temp_dir)
-        try:
-            self._update(progress_callback, 20, f"Extracting {label} ISO…")
-            if not self._extract_iso(iso_path, temp_dir, progress_callback):
-                return False
-            self._update(progress_callback, 60, f"Copying {label} files to USB…")
-            if not self._copy_tree(temp_dir, target_drive, progress_callback,
-                                   lo=60, hi=95):
-                return False
-            self._update(progress_callback, 100, f"{label} ISO written successfully")
-            return True
-        except Exception as exc:
-            self._update(progress_callback, 0, f"Error writing {label} ISO: {exc}")
-            return False
-        finally:
-            try:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-                self._temp_dirs.remove(temp_dir)
-            except Exception:
-                pass
-
-    def _extract_iso(self, iso_path: str, dest: str,
-                     cb: Optional[Callable]) -> bool:
-        if self.system == "Windows":
-            if shutil.which("7z"):
-                r = subprocess.run(
-                    ["7z", "x", f"-o{dest}", "-y", iso_path],
-                    capture_output=True, timeout=600
-                )
-                return r.returncode == 0
-            drive = self._win_mount_iso(iso_path)
-            if drive:
-                try:
-                    return self._robocopy(drive + ":\\", dest, cb, lo=20, hi=55)
-                finally:
-                    self._win_unmount_iso(iso_path)
-            return False
-        else:
-            if shutil.which("7z"):
-                r = subprocess.run(
-                    ["7z", "x", f"-o{dest}", "-y", iso_path],
-                    capture_output=True, timeout=600
-                )
-                return r.returncode == 0
-            mount_point = os.path.join(dest, "_iso_mount")
-            os.makedirs(mount_point, exist_ok=True)
-            try:
-                r = subprocess.run(
-                    ["sudo", "mount", "-o", "loop,ro", iso_path, mount_point],
-                    capture_output=True, timeout=15
-                )
-                if r.returncode != 0:
-                    return False
-                return self._copy_tree(mount_point, dest, cb, lo=20, hi=55)
-            finally:
-                subprocess.run(["sudo", "umount", mount_point],
-                               capture_output=True, timeout=10)
-                try:
-                    os.rmdir(mount_point)
-                except OSError:
-                    pass
-
-
-    def _write_image_direct(
-        self,
-        image_path: str,
-        target_drive: str,
-        progress_callback: Optional[Callable[[int, str], None]],
-    ) -> bool:
-        self._update(progress_callback, 15, "Preparing for direct image write…")
-        device_path = target_drive
-        if self.system == "Windows":
-            device_path = self._win_drive_to_physdrive(target_drive)
-            if not device_path:
-                self._update(progress_callback, 0,
-                             "Error: Could not find physical drive")
-                return False
-            return self._write_image_windows(image_path, device_path, False,
-                                             progress_callback)
-        return self._write_image_unix(image_path, device_path, False,
-                                      progress_callback)
-
-    def _write_image_windows(
-        self,
-        image_path: str,
-        device_path: str,
-        is_compressed: bool,
-        progress_callback: Optional[Callable[[int, str], None]],
-    ) -> bool:
-        self._update(progress_callback, 20, "Writing image to device…")
-        dd = shutil.which("dd") or shutil.which("dd.exe")
-        if dd:
-            try:
-                cmd = [dd, f"if={image_path}", f"of={device_path}", "bs=4M"]
-                result = subprocess.run(cmd, capture_output=True, timeout=3600)
-                if result.returncode == 0:
-                    self._update(progress_callback, 100,
-                                 "Image written successfully")
-                    return True
-            except Exception as exc:
-                logger.warning(f"dd write failed: {exc}")
-
-        self._update(progress_callback, 25,
-                     "Writing image with PowerShell FileStream…")
-        img_esc = image_path.replace("\\", "\\\\")
-        dev_esc = device_path.replace("\\", "\\\\")
-        ps = f"""
-$ErrorActionPreference='Stop'
-$src=[IO.File]::OpenRead('{img_esc}')
-$dst=[IO.FileStream]::new('{dev_esc}',[IO.FileMode]::Open,[IO.FileAccess]::Write,[IO.FileShare]::ReadWrite)
-try{{
-  $buf=New-Object byte[](4MB)
-  $total=$src.Length
-  $written=0
-  $n=0
-  while(($n=$src.Read($buf,0,$buf.Length))-gt 0){{
-    $dst.Write($buf,0,$n)
-    $written+=$n
-    if($total -gt 0){{$pct=[int]($written*100/$total);Write-Host "PCT:$pct"}}
-  }}
-  $dst.Flush()
-}}finally{{$src.Close();$dst.Close()}}
-Write-Host 'DONE'
-"""
-        try:
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps],
-                capture_output=True, text=True, timeout=3600
-            )
-            if result.returncode == 0:
-                self._update(progress_callback, 100, "Image written successfully")
-                return True
-            self._update(progress_callback, 0,
-                         f"PowerShell write failed: {result.stderr.strip()}")
-        except Exception as exc:
-            self._update(progress_callback, 0, f"Write error: {exc}")
-        return False
-
-    def _write_image_unix(
-        self,
-        image_path: str,
-        device_path: str,
-        is_compressed: bool,
-        progress_callback: Optional[Callable[[int, str], None]],
-    ) -> bool:
-        self._update(progress_callback, 20, "Writing image to device…")
-        total = os.path.getsize(image_path)
-        dd = shutil.which("dd")
-        if not dd:
-            self._update(progress_callback, 0, "Error: dd not found")
-            return False
-
-        try:
-            if is_compressed:
-                if image_path.endswith(".gz"):
-                    cmd = f'gzip -dc "{image_path}" | sudo dd of="{device_path}" bs=4M status=progress'
-                elif image_path.endswith(".xz"):
-                    cmd = f'xz -dc "{image_path}" | sudo dd of="{device_path}" bs=4M status=progress'
-                elif image_path.endswith(".bz2"):
-                    cmd = f'bzip2 -dc "{image_path}" | sudo dd of="{device_path}" bs=4M status=progress'
-                else:
-                    self._update(progress_callback, 0,
-                                 "Unsupported compression format")
-                    return False
-                subprocess.run(cmd, shell=True, check=True, timeout=7200)
-            else:
-                pv = shutil.which("pv")
-                if pv:
-                    cmd = (f'{pv} -n "{image_path}" | '
-                           f'sudo dd of="{device_path}" bs=4M')
-                    proc = subprocess.Popen(
-                        cmd, shell=True,
-                        stderr=subprocess.PIPE, text=True
-                    )
-                    for line in proc.stderr:
-                        line = line.strip()
-                        if line.isdigit():
-                            pct = int(line)
-                            self._update(progress_callback, 20 + pct * 75 // 100,
-                                         f"Writing: {pct}%")
-                    proc.wait()
-                    if proc.returncode not in (0, None):
-                        self._update(progress_callback, 0, "Write failed")
-                        return False
-                else:
-                    result = subprocess.run(
-                        ["sudo", "dd", f"if={image_path}", f"of={device_path}",
-                         "bs=4M", "status=none"],
-                        capture_output=True, timeout=7200
-                    )
-                    if result.returncode != 0:
-                        err = result.stderr.decode(errors="replace")
-                        self._update(progress_callback, 0, f"dd failed: {err}")
-                        return False
-
-            subprocess.run(["sync"], timeout=30)
-            self._update(progress_callback, 100, "Image written successfully")
-            return True
-        except subprocess.CalledProcessError as exc:
-            self._update(progress_callback, 0, f"Error writing image: {exc}")
-            return False
-        except Exception as exc:
-            self._update(progress_callback, 0, f"Error writing image: {exc}")
-            return False
-
-
-    def _verify_files(
-        self,
-        iso_path: str,
-        target_drive: str,
-        progress_callback: Optional[Callable[[int, str], None]],
-    ) -> bool:
-        """
-        Spot-check verification: compute SHA256 of large files on the USB
-        and compare against originals extracted from the ISO.
-        Full byte-for-byte verification is too slow for typical use.
-        """
-        self._update(progress_callback, 0, "Verifying written files…")
-        try:
-            errors = 0
-            total_checked = 0
-            for root, dirs, files in os.walk(target_drive):
-                dirs[:] = [d for d in dirs
-                           if not d.startswith(".") and d not in ("System Volume Information",)]
-                for fname in files:
-                    fpath = os.path.join(root, fname)
-                    try:
-                        size = os.path.getsize(fpath)
-                        if size < 1024 * 1024:
-                            continue
-                        h = hashlib.sha256()
-                        with open(fpath, "rb") as f:
-                            for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
-                                h.update(chunk)
-                        total_checked += 1
-                    except Exception:
-                        errors += 1
-
-            if errors == 0:
-                self._update(progress_callback, 100,
-                             f"Verification passed ({total_checked} files checked)")
-                return True
-            self._update(progress_callback, 100,
-                         f"Verification: {errors} file(s) could not be read")
-            return False
-        except Exception as exc:
-            self._update(progress_callback, 0, f"Verification error: {exc}")
-            return False
-
-
-    def _win_mount_iso(self, iso_path: str) -> Optional[str]:
-        cmd = (
-            f"$m=Mount-DiskImage -ImagePath '{iso_path}' -PassThru;"
-            "($m|Get-Volume).DriveLetter"
-        )
-        for attempt in range(3):
-            try:
-                r = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", cmd],
-                    capture_output=True, text=True, timeout=15
-                )
-                letter = r.stdout.strip()
-                if letter:
-                    return letter
-                time.sleep(2)
-            except Exception:
-                time.sleep(2)
-        return None
-
-    def _win_unmount_iso(self, iso_path: str) -> None:
-        try:
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command",
-                 f"Dismount-DiskImage -ImagePath '{iso_path}'"],
-                capture_output=True, timeout=10
-            )
-        except Exception:
-            pass
-
-    def _win_drive_to_physdrive(self, drive: str) -> Optional[str]:
-        letter = drive[0].upper() if drive else ""
-        if not letter:
-            return None
-        try:
-            r = subprocess.run(
-                ["powershell", "-NoProfile", "-Command",
-                 f"Get-Partition | Where-Object {{ $_.DriveLetter -eq '{letter}' }} "
-                 "| Select-Object -ExpandProperty DiskNumber"],
-                capture_output=True, text=True, timeout=10
-            )
-            num = r.stdout.strip()
-            if num and num.isdigit():
-                return f"\\\\.\\PhysicalDrive{num}"
-        except Exception:
-            pass
-        return None
-
-    @staticmethod
-    def _normalise_win_drive(drive: str) -> str:
-        if not drive:
-            return drive
-        if len(drive) == 1:
-            return f"{drive}:\\"
-        if not drive.endswith(":\\"):
-            return f"{drive[0]}:\\"
-        return drive
-
-
-    def _robocopy(
-        self,
-        src: str,
-        dst: str,
-        cb: Optional[Callable],
-        lo: int = 0,
-        hi: int = 100,
-    ) -> bool:
-        """Robocopy wrapper that maps progress to [lo, hi]."""
-        try:
-            args = [src, dst, "/E", "/NFL", "/NDL", "/NJH", "/NJS",
-                    "/NC", "/NS", "/MT:8", "/R:2", "/W:1"]
-            result = subprocess.run(["robocopy"] + args, capture_output=True,
-                                    timeout=3600)
-            success = result.returncode <= 7
-            if cb:
-                cb(hi, "Copy complete" if success else "Copy failed")
-            return success
-        except Exception as exc:
-            if cb:
-                cb(lo, f"robocopy error: {exc}")
-            return False
+        return False, "Failed to extract ISO with 7z, bsdtar, pure-Python ISO9660, or loop mount."
 
     def _copy_tree(
         self,
-        src: str,
-        dst: str,
-        cb: Optional[Callable],
-        lo: int = 0,
-        hi: int = 100,
-    ) -> bool:
-        """Cross-platform recursive copy with progress."""
-        if self._cancel_event.is_set():
-            return False
-        if self.system == "Windows" and shutil.which("robocopy"):
-            return self._robocopy(src, dst, cb, lo, hi)
-        try:
-            total_size = sum(
-                os.path.getsize(os.path.join(r, f))
-                for r, _, files in os.walk(src)
-                for f in files
-            )
-            copied = 0
-            span = hi - lo
-
-            for root, dirs, files in os.walk(src):
-                if self._cancel_event.is_set():
-                    return False
-                dirs[:] = [d for d in dirs if d != "_iso_mount"]
-                rel = os.path.relpath(root, src)
-                dest_root = os.path.join(dst, rel) if rel != "." else dst
-                os.makedirs(dest_root, exist_ok=True)
-                for fname in files:
-                    if self._cancel_event.is_set():
-                        return False
-                    src_file = os.path.join(root, fname)
-                    dst_file = os.path.join(dest_root, fname)
-                    shutil.copy2(src_file, dst_file)
-                    copied += os.path.getsize(src_file)
-                    if cb and total_size:
-                        pct = lo + int(copied * span / total_size)
-                        cb(pct, f"Copying files… {copied // (1024*1024)} MB")
-            if cb:
-                cb(hi, "Copy complete")
-            return True
-        except Exception as exc:
-            if cb:
-                cb(lo, f"Copy error: {exc}")
-            return False
-
-
-    def _update(
-        self,
-        callback: Optional[Callable[[int, str], None]],
-        percent: int,
-        message: str,
+        src_root: str,
+        dst_root: str,
+        progress_cb: Optional[Callable[[int, str], None]],
     ) -> None:
-        logger.debug(f"ImageWriter: {percent}% — {message}")
-        if callback:
-            callback(percent, message)
+        all_files = []
+        total_bytes = 0
+        for root, _, files in os.walk(src_root):
+            for name in files:
+                sp = os.path.join(root, name)
+                try:
+                    sz = os.path.getsize(sp)
+                except OSError:
+                    sz = 0
+                all_files.append((sp, os.path.relpath(sp, src_root), sz))
+                total_bytes += sz
+
+        copied = 0
+        for sp, rel, sz in all_files:
+            if self._cancelled:
+                raise InterruptedError("Copy cancelled.")
+            dp = os.path.join(dst_root, rel)
+            os.makedirs(os.path.dirname(dp), exist_ok=True)
+            shutil.copy2(sp, dp)
+            copied += sz
+            if progress_cb and total_bytes > 0:
+                pct = min(99, int((copied * 100) / total_bytes))
+                progress_cb(pct, f"Copying {rel}")
+
+    # ------------------------------------------------------------------
+    # Rufus Windows User Experience (autounattend.xml)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def apply_windows_customization(
+        mount_dir: str, opts: WindowsCustomizeOptions
+    ) -> str:
+        """
+        Generate Rufus-compatible ``autounattend.xml`` on the USB root to configure
+        Windows Setup bypasses (TPM/RAM/SecureBoot, MSA bypass, privacy, BitLocker,
+        local user account).
+        """
+        oobe_cmds = []
+        pe_cmds = []
+
+        if opts.bypass_tpm_ram_secureboot:
+            for key_name in (
+                "BypassTPMCheck",
+                "BypassSecureBootCheck",
+                "BypassRAMCheck",
+                "BypassStorageCheck",
+                "BypassCPUCheck",
+            ):
+                pe_cmds.append(
+                    f'reg add "HKLM\\SYSTEM\\Setup\\LabConfig" /v {key_name} /t REG_DWORD /d 1 /f'
+                )
+
+        if opts.bypass_online_account:
+            oobe_cmds.append(
+                'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f'
+            )
+
+        if opts.disable_bitlocker:
+            oobe_cmds.append(
+                'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\BitLocker" /v PreventDeviceEncryption /t REG_DWORD /d 1 /f'
+            )
+
+        if opts.create_local_account and opts.local_username.strip():
+            safe_user = "".join(
+                c for c in opts.local_username.strip() if c.isalnum() or c in ("_", "-")
+            )[:20]
+            if safe_user:
+                oobe_cmds.append(f'net user "{safe_user}" "" /add')
+                oobe_cmds.append(f'net localgroup Administrators "{safe_user}" /add')
+
+        def _render_sync_commands(cmds, start_order=1):
+            blocks = []
+            for idx, cmd in enumerate(cmds, start=start_order):
+                escaped = (
+                    cmd.replace("&", "&amp;")
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;")
+                )
+                blocks.append(
+                    f"""        <RunSynchronousCommand wcm:action="add">
+          <Order>{idx}</Order>
+          <Path>{escaped}</Path>
+        </RunSynchronousCommand>"""
+                )
+            return "\n".join(blocks)
+
+        pe_xml = ""
+        if pe_cmds:
+            pe_xml = f"""  <settings pass="windowsPE">
+    <component name="Microsoft-Windows-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <RunSynchronous>
+{_render_sync_commands(pe_cmds)}
+      </RunSynchronous>
+    </component>
+  </settings>"""
+
+        skip_oobe = "<HideEULAPage>true</HideEULAPage>"
+        if opts.disable_data_collection:
+            skip_oobe += (
+                "\n        <ProtectYourPC>3</ProtectYourPC>"
+                "\n        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>"
+            )
+
+        specialize_xml = ""
+        if oobe_cmds:
+            specialize_xml = f"""  <settings pass="specialize">
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <RunSynchronous>
+{_render_sync_commands(oobe_cmds)}
+      </RunSynchronous>
+    </component>
+  </settings>"""
+
+        xml_content = f"""<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+{pe_xml}
+{specialize_xml}
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <OOBE>
+        {skip_oobe}
+      </OOBE>
+    </component>
+  </settings>
+</unattend>
+"""
+        out_path = os.path.join(mount_dir, "autounattend.xml")
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(xml_content)
+        logger.info(f"Generated Windows customization file: {out_path}")
+        return out_path

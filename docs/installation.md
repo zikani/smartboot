@@ -1,237 +1,58 @@
 # Installation Guide
 
-This guide provides detailed installation instructions for SmartBoot on different operating systems.
+## Requirements
 
-## System Requirements
+- **Python**: 3.10 or newer (tested on Python 3.11)
+- **GUI Framework**: `PyQt5 >= 5.15.0` (with QtSvg support)
 
-### Minimum Requirements
-- **Python**: 3.7 or higher
-- **RAM**: 512 MB minimum
-- **Disk Space**: 100 MB for application
-- **USB Drive**: At least 4 GB for bootable media creation
+### Optional System Tools (for full hardware flashing on Linux)
+- `util-linux` (`lsblk`, `wipefs`, `umount`, `mount`)
+- `parted`
+- `dosfstools` (`mkfs.vfat`), `ntfs-3g` (`mkfs.ntfs`), `exfatprogs` (`mkfs.exfat`), `e2fsprogs` (`mkfs.ext4`)
+- `p7zip-full` (`7z`) or `libarchive-tools` (`bsdtar`) for UDF ISOs
+- `syslinux` / `grub2` for BIOS/EFI bootloader installation
 
-### Supported Operating Systems
-- Windows 7/8/10/11 (x64)
-- Linux (Ubuntu, Debian, Fedora, Arch, etc.)
-- macOS 10.14 (Mojave) or later
+---
 
-## Installation
+## Desktop Installation
+
+### Linux (Debian / Ubuntu)
+
+```bash
+sudo apt-get update
+sudo apt-get install -y python3-pip python3-pyqt5 python3-pyqt5.qtsvg parted dosfstools ntfs-3g exfatprogs p7zip-full
+pip install -r requirements.txt
+sudo python3 main.py
+```
+
+*(Root / `sudo` privileges are required on Linux to partition and format physical `/dev/sdX` block devices.)*
 
 ### Windows
 
-#### Option 1: Using pip (Recommended)
+1. Install Python 3.11+ from [python.org](https://www.python.org/downloads/).
+2. Install dependencies and launch as Administrator:
 
-1. Install Python 3.7 or higher from [python.org](https://www.python.org/downloads/)
-2. During installation, check "Add Python to PATH"
-3. Open Command Prompt or PowerShell
-4. Install SmartBoot:
-   ```bash
-   pip install smartboot
-   ```
-5. Run SmartBoot:
-   ```bash
-   smartboot
-   ```
-
-#### Option 2: From Source
-
-1. Install Python 3.7 or higher
-2. Install Git from [git-scm.com](https://git-scm.com/download/win)
-3. Clone the repository:
-   ```bash
-   git clone https://github.com/zikani/smartboot.git
-   cd smartboot
-   ```
-4. Create a virtual environment:
-   ```bash
-   python -m venv venv
-   venv\Scripts\activate
-   ```
-5. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-6. Run the application:
-   ```bash
-   python main.py
-   ```
-
-### Linux
-
-#### Debian/Ubuntu
-
-```bash
-# Install dependencies
-sudo apt update
-sudo apt install python3 python3-pip python3-venv git
-
-# Clone repository
-git clone https://github.com/zikani/smartboot.git
-cd smartboot
-
-# Create virtual environment
-python3 -m venv venv
-source venv/bin/activate
-
-# Install dependencies
+```powershell
 pip install -r requirements.txt
-
-# Run application
-python main.py
-```
-
-#### Fedora/RHEL
-
-```bash
-# Install dependencies
-sudo dnf install python3 python3-pip git
-
-# Clone repository
-git clone https://github.com/zikani/smartboot.git
-cd smartboot
-
-# Create virtual environment
-python3 -m venv venv
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Run application
-python main.py
-```
-
-#### Arch Linux
-
-```bash
-# Install dependencies
-sudo pacman -S python python-pip git
-
-# Clone repository
-git clone https://github.com/zikani/smartboot.git
-cd smartboot
-
-# Create virtual environment
-python3 -m venv venv
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Run application
 python main.py
 ```
 
 ### macOS
 
 ```bash
-# Install Homebrew if not already installed
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-
-# Install Python 3
-brew install python3 git
-
-# Clone repository
-git clone https://github.com/zikani/smartboot.git
-cd smartboot
-
-# Create virtual environment
-python3 -m venv venv
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Run application
-python main.py
+pip3 install -r requirements.txt
+sudo python3 main.py
 ```
 
-## Dependencies
+---
 
-SmartBoot requires the following Python packages:
+## Headless / Browser Preview via noVNC
 
-- **PyQt5** (>=5.15.0) - GUI framework
-- **Python standard library modules** - os, subprocess, platform, tempfile, shutil, logging, typing
+In headless Linux containers without a physical monitor:
 
-See `requirements.txt` for the complete list.
-
-## Troubleshooting
-
-### Windows
-
-#### "python is not recognized"
-- Ensure Python is installed and added to PATH
-- Restart Command Prompt after installation
-
-#### "Access Denied" Errors
-- Run Command Prompt/PowerShell as Administrator
-- Some operations require elevated privileges
-
-#### USB Device Not Detected
-- Ensure USB drive is properly connected
-- Try a different USB port
-- Run as Administrator
-
-### Linux
-
-#### Permission Denied
-- Run with sudo: `sudo python main.py`
-- Or add user to appropriate groups (disk, plugdev)
-
-#### USB Device Not Detected
-- Ensure udev rules are properly configured
-- Check if USB is mounted: `lsblk`
-- Try running with sudo
-
-### macOS
-
-#### "Command Not Found"
-- Ensure Homebrew is properly installed
-- Restart terminal after installation
-
-#### USB Device Not Detected
-- Grant Full Disk Access in System Preferences
-- Run with sudo: `sudo python main.py`
-
-## Uninstallation
-
-### Windows (pip)
 ```bash
-pip uninstall smartboot
+sudo apt-get install -y xvfb openbox x11vnc novnc websockify x11-utils
+npm run dev
 ```
 
-### From Source
-Simply delete the cloned directory:
-```bash
-# Windows
-rmdir /s smartboot
-
-# Linux/macOS
-rm -rf smartboot
-```
-
-## Upgrading
-
-### From pip
-```bash
-pip install --upgrade smartboot
-```
-
-### From Source
-```bash
-cd smartboot
-git pull
-source venv/bin/activate  # or venv\Scripts\activate on Windows
-pip install -r requirements.txt --upgrade
-```
-
-## Portable Version (Windows)
-
-A portable version (no installation required) can be created by:
-
-1. Download the source code
-2. Install dependencies to a local directory
-3. Use a Python portable distribution
-4. Run directly from the directory
-
-See the [Building](building.md) guide for more details.
+Open `http://localhost:3000/` in any browser to access the live SmartBoot GUI over noVNC.

@@ -1,195 +1,53 @@
-import unittest
-from core.boot_sector.manager import BootSectorManager
-from core.boot_sector.windows import WindowsBootSector
-from unittest.mock import patch
-from subprocess import CompletedProcess, TimeoutExpired
-import shutil
-import subprocess
+"""Tests for BootSectorManager, MBR generation, and PE-COFF UEFI validation."""
+
 import os
+import struct
+import tempfile
+import unittest
+
+from core.boot_sector.base import BaseBootSector
+from core.boot_sector.manager import BootSectorManager
+from core.models import BootSelection, FormatOptions, TargetSystem, USBDevice, WriteJobOptions
 
 
 class TestBootSector(unittest.TestCase):
-    def test_import(self):
-        self.assertTrue(True)
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
 
-    def test_boot_sector_manager_instantiation(self):
-        mgr = BootSectorManager()
-        self.assertIsInstance(mgr, BootSectorManager)
-        self.assertIsNotNone(mgr._impl)
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
 
-    def test_write_boot_sector_invalid_device(self):
-        mgr = BootSectorManager()
-        dummy_device = {'error': 'test error'}
-        dummy_options = {'boot_type': 'bios'}
-        result = mgr.write_boot_sector(dummy_device, dummy_options, None)
-        self.assertIsInstance(result, bool)
-        self.assertFalse(result)
+    def test_mbr_code_preserves_bios_id(self) -> None:
+        mbr = BaseBootSector.build_mbr_boot_code(0x81)
+        self.assertEqual(len(mbr), 440)
+        self.assertIn(b"\xb2\x81", mbr)
 
-    def test_write_boot_sector_no_admin(self):
-        mgr = BootSectorManager()
-        dummy_device = {'name': 'test', 'number': 1}
-        dummy_options = {'boot_type': 'bios'}
-        with patch.object(mgr._impl, 'check_admin_privileges', return_value=False):
-            result = mgr.write_boot_sector(dummy_device, dummy_options, None)
-            self.assertIsInstance(result, bool)
-            self.assertFalse(result)
+    def test_pe_efi_validation(self) -> None:
+        efi_dir = os.path.join(self.tmp.name, "EFI", "BOOT")
+        os.makedirs(efi_dir, exist_ok=True)
+        efi_path = os.path.join(efi_dir, "BOOTX64.EFI")
 
-    def test_write_boot_sector_valid_device(self):
-        mgr = BootSectorManager()
-        dummy_device = {'name': 'test', 'number': 1}
-        dummy_options = {'boot_type': 'bios'}
-        with patch.object(mgr._impl, 'check_admin_privileges', return_value=True), \
-             patch.object(mgr._impl, 'write_bios_boot', return_value=True):
-            result = mgr.write_boot_sector(dummy_device, dummy_options, None)
-            self.assertIsInstance(result, bool)
-            self.assertTrue(result)
+        pe = bytearray(256)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 60, 128)
+        pe[128:132] = b"PE\x00\x00"
+        with open(efi_path, "wb") as f:
+            f.write(pe)
 
-    def test_write_boot_sector_uefi(self):
-        mgr = BootSectorManager()
-        dummy_device = {'name': 'test', 'number': 1}
-        dummy_options = {'boot_type': 'uefi'}
-        with patch.object(mgr._impl, 'check_admin_privileges', return_value=True), \
-             patch.object(mgr._impl, 'write_uefi_boot', return_value=True):
-            result = mgr.write_boot_sector(dummy_device, dummy_options, None)
-            self.assertIsInstance(result, bool)
-            self.assertTrue(result)
+        self.assertTrue(BaseBootSector.is_valid_pe_efi(efi_path))
+        found = BaseBootSector.find_uefi_bootloader(self.tmp.name)
+        self.assertEqual(found, efi_path)
 
-    def test_write_boot_sector_freedos(self):
-        mgr = BootSectorManager()
-        dummy_device = {'name': 'test', 'number': 1}
-        dummy_options = {'boot_type': 'freedos'}
-        with patch.object(mgr._impl, 'check_admin_privileges', return_value=True), \
-             patch.object(mgr._impl, 'write_freedos_boot', return_value=True):
-            result = mgr.write_boot_sector(dummy_device, dummy_options, None)
-            self.assertIsInstance(result, bool)
-            self.assertTrue(result)
-
-    def test_write_boot_sector_dummy(self):
-        mgr = BootSectorManager()
-        result = mgr.write_boot_sector({}, {}, None)
-        self.assertIsInstance(result, bool)
-
-
-class TestSyslinuxBoot(unittest.TestCase):
-    """Tests for syslinux boot sector writing functionality."""
-
-    @patch('subprocess.run')
-    @patch('os.path.exists')
-    @patch('shutil.which')
-    def test_syslinux_success(self, mock_which, mock_exists, mock_run):
-        """Test successful syslinux execution."""
-        mock_which.return_value = '/usr/bin/syslinux'
-        mock_exists.return_value = True
-        mock_run.return_value = CompletedProcess([], 0, '', '')
-
-        boot_sector = WindowsBootSector(resource_dir="/tmp")
-        result = boot_sector._try_windows_syslinux('E', None)
-        self.assertTrue(result)
-        mock_run.assert_called_once_with(
-            ['/usr/bin/syslinux', '-maf', 'E:'],
-            capture_output=True,
-            text=True,
-            timeout=30
+    def test_non_bootable_skips_bootloader(self) -> None:
+        mgr = BootSectorManager(system_override="Linux")
+        dev = USBDevice("sdb", "/dev/sdb", "USB", 8 * 1024 ** 3, "8.0 GB")
+        opts = WriteJobOptions(
+            boot_selection=BootSelection.NON_BOOTABLE,
+            format_options=FormatOptions(target_system=TargetSystem.BIOS),
         )
-
-    @patch('shutil.which')
-    def test_syslinux_not_found(self, mock_which):
-        """Test when syslinux is not found in PATH."""
-        mock_which.return_value = None
-
-        boot_sector = WindowsBootSector(resource_dir="/tmp")
-        result = boot_sector._try_windows_syslinux('E', None)
-        self.assertFalse(result)
-
-    @patch('subprocess.run')
-    @patch('os.path.exists')
-    @patch('shutil.which')
-    def test_syslinux_failure(self, mock_which, mock_exists, mock_run):
-        """Test syslinux command failure."""
-        mock_which.return_value = '/usr/bin/syslinux'
-        mock_exists.return_value = True
-        mock_run.return_value = CompletedProcess([], 1, '', 'Error message')
-
-        boot_sector = WindowsBootSector(resource_dir="/tmp")
-        result = boot_sector._try_windows_syslinux('E', None)
-        self.assertFalse(result)
-
-    @patch('subprocess.run')
-    @patch('os.path.exists')
-    @patch('shutil.which')
-    def test_syslinux_timeout(self, mock_which, mock_exists, mock_run):
-        """Test syslinux timeout."""
-        mock_which.return_value = '/usr/bin/syslinux'
-        mock_exists.return_value = True
-        mock_run.side_effect = TimeoutExpired(['syslinux'], 30)
-
-        boot_sector = WindowsBootSector(resource_dir="/tmp")
-        result = boot_sector._try_windows_syslinux('E', None)
-        self.assertFalse(result)
-
-    @patch('os.path.exists')
-    @patch('shutil.which')
-    def test_drive_not_found(self, mock_which, mock_exists):
-        """Test when target drive doesn’t exist."""
-        mock_which.return_value = '/usr/bin/syslinux'
-        mock_exists.return_value = False
-
-        boot_sector = WindowsBootSector(resource_dir="/tmp")
-        result = boot_sector._try_windows_syslinux('E', None)
-        self.assertFalse(result)
-
-
-class TestSyslinuxIntegration(unittest.TestCase):
-    """Integration tests for syslinux that require actual installation."""
-
-    @classmethod
-    def setUpClass(cls):
-        """Check if syslinux is available before running these tests."""
-        cls.syslinux_available = bool(shutil.which('syslinux') or shutil.which('syslinux.exe'))
-
-    @unittest.skipUnless(shutil.which('syslinux') or shutil.which('syslinux.exe'), 
-                        "syslinux not installed")
-    def test_syslinux_installed(self):
-        """Verify syslinux is actually installed on the system."""
-        self.assertTrue(self.syslinux_available, "syslinux should be installed for these tests")
-
-    @unittest.skipUnless(shutil.which('syslinux') or shutil.which('syslinux.exe'), 
-                        "syslinux not installed")
-    def test_syslinux_version(self):
-        """Test basic syslinux version check."""
-        try:
-            result = subprocess.run(
-                ['syslinux', '--version'],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            self.assertEqual(result.returncode, 0)
-            self.assertIn('syslinux', result.stdout.lower())
-        except subprocess.CalledProcessError as e:
-            self.fail(f"syslinux version check failed: {e.stderr}")
-
-    @unittest.skipUnless(shutil.which('syslinux') or shutil.which('syslinux.exe'), 
-                        "syslinux not installed")
-    @unittest.skip("Requires actual test drive - modify DRIVE_LETTER before running")
-    def test_syslinux_on_test_drive(self):
-        """Test actual syslinux execution on a test drive."""
-        DRIVE_LETTER = 'X'
-        test_drive = f"{DRIVE_LETTER}:"
-        
-        if not os.path.exists(test_drive):
-            self.skipTest(f"Test drive {test_drive} not available")
-        
-        boot_sector = WindowsBootSector(resource_dir="/tmp")
-        
-        def progress_callback(percent, message):
-            print(f"{percent}%: {message}")
-        
-        try:
-            result = boot_sector._try_windows_syslinux(DRIVE_LETTER, progress_callback)
-            self.assertIsInstance(result, bool)
-        except Exception as e:
-            self.fail(f"syslinux failed on test drive: {str(e)}")
+        ok, msg = mgr.write_boot_sector(dev, self.tmp.name, opts)
+        self.assertTrue(ok)
+        self.assertIn("Non-bootable", msg)
 
 
 if __name__ == "__main__":

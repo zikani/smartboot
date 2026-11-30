@@ -1,0 +1,12 @@
+{
+  "name": "smartboot",
+  "version": "0.1.2",
+  "private": true,
+  "description": "SmartBoot PyQt5 USB Boot Media Creator served via noVNC",
+  "scripts": {
+    "dev": "node server.mjs",
+    "build": "node --check server.mjs && python3 -m compileall -q main.py core gui resources utils tests",
+    "start": "node server.mjs",
+    "lint": "node --check server.mjs && python3 -m compileall -q main.py core gui resources utils tests"
+  }
+}

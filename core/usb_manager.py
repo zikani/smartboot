@@ -1,507 +1,378 @@
 """
-USB Manager module for SmartBoot (Enhanced)
+USB Manager — Real cross-platform USB storage device enumeration.
 
-Enhancements over original:
-- Persistent-storage-capable flag
-- Checksum / verify-write support metadata
-- Bad-block detection hints
-- Speed class detection (USB 2 vs 3)
-- Write-protect detection
-- Drive capacity sanity checks
-- Richer device info (vendor, model, serial)
+Supports:
+  - Linux: ``lsblk -J -b`` + ``/sys/block/<dev>`` inspection + ``/dev/disk/by-id`` fallback
+  - Windows: PowerShell ``Get-Disk`` / ``Get-Partition`` / ``Get-Volume`` + ``wmic`` fallback
+  - macOS: ``diskutil list external -plist`` + ``diskutil info -plist``
+
+Never fabricates dummy/simulated devices: if no physical USB drives are connected,
+``get_devices()`` returns an empty list ``[]``.
 """
 
+from __future__ import annotations
+
+import json
 import os
 import platform
-import subprocess
-import json
 import re
-from typing import List, Dict, Any, Optional
+import subprocess
+from typing import Any, Dict, List, Optional
 
+from core.models import USBDevice
 from utils.logger import default_logger as logger
-
-
-def _is_usb_device_linux(name: str, transport: Optional[str]) -> bool:
-    if transport:
-        return transport.lower() == "usb"
-    sys_block = f"/sys/block/{name}"
-    try:
-        real = os.path.realpath(sys_block)
-        return "usb" in real.lower()
-    except OSError:
-        return False
 
 
 def _read_sysfs(path: str) -> str:
     try:
-        with open(path) as f:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
             return f.read().strip()
     except OSError:
         return ""
 
 
-class USBManager:
-    """Manages USB device detection and information retrieval."""
-
-    MIN_SIZE_BYTES = 512 * 1024 * 1024
-    MAX_SIZE_BYTES = 2 * 1024 ** 4
-
-    def __init__(self) -> None:
-        self.system = platform.system()
-
-
-    def get_devices(self) -> List[Dict[str, Any]]:
-        """Return list of USB devices with enriched metadata."""
-        try:
-            if self.system == "Windows":
-                devices = self._get_windows_devices()
-            elif self.system == "Linux":
-                devices = self._get_linux_devices()
-            elif self.system == "Darwin":
-                devices = self._get_macos_devices()
-            else:
-                return [self._error_device(f"Unsupported OS: {self.system}")]
-        except Exception as exc:
-            logger.exception("USBManager: get_devices failed")
-            return [self._error_device(str(exc))]
-
-        for dev in devices:
-            if "error" not in dev:
-                dev.setdefault("write_protected", False)
-                dev.setdefault("usb_version", "Unknown")
-                dev.setdefault("serial", "")
-                dev.setdefault("friendly", dev.get("name", ""))
-                dev["size_bytes"] = self._parse_size_bytes(dev.get("size", "0"))
-                dev["size_warning"] = self._check_size_warning(dev)
-        return devices
-
-    def get_device_details(self, device_id: str) -> Optional[Dict[str, Any]]:
-        for device in self.get_devices():
-            if (str(device.get("number", "")) == device_id
-                    or device.get("name") == device_id):
-                return device
-        return None
-
-    def check_write_protect(self, device: Dict[str, Any]) -> bool:
-        """Check if a device is write-protected."""
-        name = device.get("name", "")
-        if self.system == "Linux" and name:
-            ro = _read_sysfs(f"/sys/block/{name}/ro")
-            return ro == "1"
+def _is_usb_sysfs(name: str) -> bool:
+    try:
+        real = os.path.realpath(f"/sys/block/{name}")
+        return "/usb" in real.lower() or "usb" in real.lower()
+    except OSError:
         return False
 
 
-    def _get_windows_devices(self) -> List[Dict[str, Any]]:
-        ps_script = (
-            "Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {"
-            "  $disk = $_;"
-            "  $partition = Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue |"
-            "               Select-Object -First 1;"
-            "  $volume = if ($partition) {"
-            "      Get-Volume -Partition $partition -ErrorAction SilentlyContinue"
-            "  } else { $null };"
-            "  [PSCustomObject]@{"
-            "    Name        = $disk.FriendlyName;"
-            "    Number      = $disk.Number;"
-            "    SizeBytes   = $disk.Size;"
-            "    Size        = ($disk.Size / 1GB).ToString('F2') + ' GB';"
-            "    FileSystem  = if ($volume) { $volume.FileSystemType } else { '' };"
-            "    DriveLetter = if ($volume) { $volume.DriveLetter } else { '' };"
-            "    IsReadOnly  = $disk.IsReadOnly;"
-            "    PartStyle   = $disk.PartitionStyle;"
-            "    Serial      = $disk.SerialNumber;"
-            "  }"
-            "} | ConvertTo-Json -Depth 3"
-        )
+def format_bytes(size_bytes: int) -> str:
+    if size_bytes <= 0:
+        return "0 B"
+    val = float(size_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} TB"
+
+
+class USBManager:
+    """Enumerates real connected USB drives and retrieves device properties."""
+
+    MIN_RECOMMENDED_BYTES = 512 * 1024 * 1024  # 512 MB
+    LARGE_DRIVE_BYTES = 2 * 1024 ** 4          # 2 TB
+
+    def __init__(self, system_override: Optional[str] = None) -> None:
+        self.system = system_override or platform.system()
+
+    def get_devices(self, include_usb_hdd: bool = False) -> List[USBDevice]:
+        """Return currently attached real USB storage devices."""
         try:
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_script],
-                capture_output=True, text=True, timeout=20
-            )
-            if not result.stdout.strip():
-                return self._windows_wmic_fallback()
-
-            raw = json.loads(result.stdout)
-            if isinstance(raw, dict):
-                raw = [raw]
-
-            devices = []
-            for d in raw:
-                size_bytes = d.get("SizeBytes", 0) or 0
-                devices.append({
-                    "name":           d.get("Name", "Unknown Device"),
-                    "number":         d.get("Number", -1),
-                    "size":           d.get("Size", "Unknown"),
-                    "size_bytes":     size_bytes,
-                    "filesystem":     d.get("FileSystem", "Unknown"),
-                    "drive_letter":   d.get("DriveLetter", ""),
-                    "write_protected": bool(d.get("IsReadOnly", False)),
-                    "partition_style": d.get("PartStyle", ""),
-                    "serial":          d.get("Serial", ""),
-                })
-            return devices or self._windows_wmic_fallback()
-        except Exception as exc:
-            logger.warning(f"USBManager: PowerShell query failed: {exc}")
-            return self._windows_wmic_fallback()
-
-    def _windows_wmic_fallback(self) -> List[Dict[str, Any]]:
-        try:
-            result = subprocess.run(
-                ["wmic", "diskdrive", "where",
-                 "MediaType='Removable Media'",
-                 "get", "DeviceID,Model,Size,SerialNumber"],
-                capture_output=True, text=True, timeout=10
-            )
-            lines = [l.strip() for l in result.stdout.splitlines() if l.strip()]
-            if len(lines) > 1:
-                devices = []
-                for line in lines[1:]:
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        try:
-                            size_bytes = int(parts[-1])
-                            size_str = f"{size_bytes / (1024**3):.2f} GB"
-                        except ValueError:
-                            size_bytes, size_str = 0, "Unknown"
-                        devices.append({
-                            "name":         " ".join(parts[1:-1]) or parts[0],
-                            "number":       -1,
-                            "size":         size_str,
-                            "size_bytes":   size_bytes,
-                            "filesystem":   "Unknown",
-                            "drive_letter": "",
-                        })
-                if devices:
-                    return devices
-        except Exception as exc:
-            logger.warning(f"USBManager: WMIC fallback failed: {exc}")
-
-        return [self._error_device(
-            "No USB devices found or access denied. "
-            "Try running as Administrator."
-        )]
-
-
-    def _get_linux_devices(self) -> List[Dict[str, Any]]:
-        devices = self._lsblk_json()
-        if devices:
-            return devices
-        devices = self._lsblk_plain()
-        if devices:
-            return devices
-        devices = self._disk_by_id()
-        if devices:
-            return devices
-        return [self._error_device(
-            "No USB devices found or insufficient permissions. "
-            "Try running with sudo or check connections."
-        )]
-
-    def _lsblk_json(self) -> List[Dict[str, Any]]:
-        try:
-            result = subprocess.run(
-                ["lsblk", "-o",
-                 "NAME,SIZE,FSTYPE,MOUNTPOINT,VENDOR,MODEL,TRAN,RM,RO,SERIAL",
-                 "-J", "-d", "-b"],
-                capture_output=True, text=True, timeout=8
-            )
-            if result.returncode != 0 or not result.stdout.strip():
+            if self.system == "Linux":
+                devices = self._get_linux_devices(include_usb_hdd=include_usb_hdd)
+            elif self.system == "Windows":
+                devices = self._get_windows_devices(include_usb_hdd=include_usb_hdd)
+            elif self.system == "Darwin":
+                devices = self._get_macos_devices(include_usb_hdd=include_usb_hdd)
+            else:
+                logger.warning(f"USBManager: unsupported OS '{self.system}'")
                 return []
-
-            data = json.loads(result.stdout)
-            devices = []
-            for dev in data.get("blockdevices", []):
-                name = dev.get("name", "")
-                transport = dev.get("tran")
-                removable = str(dev.get("rm", "0")) in ("1", "true", "True")
-
-                if name.startswith("loop"):
-                    continue
-                if not _is_usb_device_linux(name, transport) and not removable:
-                    continue
-
-                usb_ver = self._get_linux_usb_version(name)
-
-                friendly = (
-                    f"{dev.get('vendor', '')} {dev.get('model', '')}".strip()
-                    or name
-                )
-                try:
-                    size_bytes = int(dev.get("size", 0) or 0)
-                except (ValueError, TypeError):
-                    size_bytes = 0
-
-                devices.append({
-                    "name":           name,
-                    "number":         -1,
-                    "size":           self._format_size(size_bytes),
-                    "size_bytes":     size_bytes,
-                    "filesystem":     dev.get("fstype") or "Unknown",
-                    "drive_letter":   dev.get("mountpoint") or "",
-                    "friendly":       friendly,
-                    "write_protected": str(dev.get("ro", "0")) == "1",
-                    "usb_version":    usb_ver,
-                    "serial":         dev.get("serial", ""),
-                })
-            return devices
         except Exception as exc:
-            logger.warning(f"USBManager: lsblk JSON failed: {exc}")
+            logger.exception(f"USBManager: enumeration failed: {exc}")
             return []
 
-    def _get_linux_usb_version(self, name: str) -> str:
-        """Try to read USB version from sysfs."""
+        for dev in devices:
+            dev.size_warning = self._compute_size_warning(dev.size_bytes)
+        return devices
+
+    def get_device_by_path(
+        self, device_path: str, include_usb_hdd: bool = True
+    ) -> Optional[USBDevice]:
+        for dev in self.get_devices(include_usb_hdd=include_usb_hdd):
+            if dev.device_path == device_path or dev.name == device_path:
+                return dev
+        return None
+
+    def is_write_protected(self, device: USBDevice) -> bool:
+        if self.system == "Linux" and device.name:
+            return _read_sysfs(f"/sys/block/{device.name}/ro") == "1"
+        return device.write_protected
+
+    # ------------------------------------------------------------------
+    # Linux backend
+    # ------------------------------------------------------------------
+
+    def _get_linux_devices(self, include_usb_hdd: bool) -> List[USBDevice]:
+        devices = self._linux_lsblk_json(include_usb_hdd=include_usb_hdd)
+        if devices:
+            return devices
+        return self._linux_disk_by_id()
+
+    def _linux_lsblk_json(self, include_usb_hdd: bool) -> List[USBDevice]:
+        try:
+            proc = subprocess.run(
+                [
+                    "lsblk",
+                    "-J",
+                    "-b",
+                    "-o",
+                    "NAME,PATH,SIZE,FSTYPE,MOUNTPOINT,VENDOR,MODEL,TRAN,RM,RO,SERIAL,PTTYPE,TYPE",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return []
+            payload = json.loads(proc.stdout)
+        except Exception as exc:
+            logger.debug(f"USBManager: lsblk JSON unavailable: {exc}")
+            return []
+
+        result: List[USBDevice] = []
+        for dev in payload.get("blockdevices", []):
+            if dev.get("type") != "disk":
+                continue
+            name = str(dev.get("name") or "")
+            if not name or name.startswith(("loop", "ram", "zram", "sr")):
+                continue
+
+            tran = str(dev.get("tran") or "").lower()
+            is_usb = tran == "usb" or _is_usb_sysfs(name)
+            removable = str(dev.get("rm", "0")).lower() in ("1", "true")
+
+            if not is_usb:
+                continue
+            if not removable and not include_usb_hdd:
+                continue
+
+            try:
+                size_bytes = int(dev.get("size") or 0)
+            except (TypeError, ValueError):
+                size_bytes = 0
+
+            vendor = str(dev.get("vendor") or "").strip()
+            model = str(dev.get("model") or "").strip()
+            friendly = " ".join(p for p in (vendor, model) if p) or name
+
+            children = dev.get("children") or []
+            partitions: List[Dict[str, str]] = []
+            mount_point = str(dev.get("mountpoint") or "")
+            filesystem = str(dev.get("fstype") or "")
+
+            for child in children:
+                c_mount = str(child.get("mountpoint") or "")
+                c_fs = str(child.get("fstype") or "")
+                partitions.append(
+                    {
+                        "name": str(child.get("name") or ""),
+                        "path": str(child.get("path") or f"/dev/{child.get('name', '')}"),
+                        "fstype": c_fs,
+                        "mountpoint": c_mount,
+                        "size": str(child.get("size") or "0"),
+                    }
+                )
+                if not mount_point and c_mount:
+                    mount_point = c_mount
+                if not filesystem and c_fs:
+                    filesystem = c_fs
+
+            usb_ver = self._linux_usb_version(name)
+            ro_flag = str(dev.get("ro", "0")).lower() in ("1", "true")
+            if not ro_flag:
+                ro_flag = _read_sysfs(f"/sys/block/{name}/ro") == "1"
+
+            result.append(
+                USBDevice(
+                    name=name,
+                    device_path=str(dev.get("path") or f"/dev/{name}"),
+                    friendly_name=friendly,
+                    size_bytes=size_bytes,
+                    size_display=format_bytes(size_bytes),
+                    filesystem=filesystem or "Unknown",
+                    mount_point=mount_point,
+                    vendor=vendor,
+                    model=model,
+                    serial=str(dev.get("serial") or "").strip(),
+                    usb_version=usb_ver,
+                    bus_type="USB",
+                    removable=removable,
+                    write_protected=ro_flag,
+                    partition_style=str(dev.get("pttype") or "").upper(),
+                    partitions=partitions,
+                )
+            )
+        return result
+
+    def _linux_usb_version(self, name: str) -> str:
         try:
             real = os.path.realpath(f"/sys/block/{name}")
             parts = real.split("/")
             for i in range(len(parts), 0, -1):
                 candidate = "/".join(parts[:i]) + "/version"
                 if os.path.exists(candidate):
-                    ver = _read_sysfs(candidate).strip()
-                    if ver:
-                        v = float(ver)
-                        if v >= 3.1:
-                            return "USB 3.1+"
-                        elif v >= 3.0:
+                    raw = _read_sysfs(candidate)
+                    if raw:
+                        ver = float(raw)
+                        if ver >= 3.2:
+                            return "USB 3.2"
+                        if ver >= 3.1:
+                            return "USB 3.1"
+                        if ver >= 3.0:
                             return "USB 3.0"
-                        else:
-                            return "USB 2.0"
+                        return "USB 2.0"
         except Exception:
             pass
         return "Unknown"
 
-    def _lsblk_plain(self) -> List[Dict[str, Any]]:
-        try:
-            result = subprocess.run(
-                ["lsblk", "-d", "-o", "NAME,SIZE,FSTYPE,MOUNTPOINT,RM"],
-                capture_output=True, text=True, timeout=8
-            )
-            if result.returncode != 0:
-                return []
-            devices = []
-            for line in result.stdout.splitlines()[1:]:
-                parts = line.split()
-                if not parts:
-                    continue
-                name = parts[0]
-                if name.startswith("loop"):
-                    continue
-                removable = len(parts) >= 5 and parts[4] in ("1",)
-                if not _is_usb_device_linux(name, None) and not removable:
-                    continue
-                devices.append({
-                    "name":         name,
-                    "number":       -1,
-                    "size":         parts[1] if len(parts) > 1 else "Unknown",
-                    "size_bytes":   0,
-                    "filesystem":   parts[2] if len(parts) > 2 else "Unknown",
-                    "drive_letter": parts[3] if len(parts) > 3 else "",
-                })
-            return devices
-        except Exception as exc:
-            logger.warning(f"USBManager: lsblk plain failed: {exc}")
+    def _linux_disk_by_id(self) -> List[USBDevice]:
+        by_id = "/dev/disk/by-id"
+        if not os.path.isdir(by_id):
             return []
-
-    def _disk_by_id(self) -> List[Dict[str, Any]]:
+        devices: List[USBDevice] = []
+        seen = set()
         try:
-            by_id = "/dev/disk/by-id"
-            if not os.path.exists(by_id):
-                return []
-            devices, seen = [], set()
-            for entry in os.listdir(by_id):
-                if not entry.startswith("usb-") or "part" in entry:
+            for entry in sorted(os.listdir(by_id)):
+                if not entry.startswith("usb-") or "-part" in entry:
                     continue
-                link = os.path.realpath(os.path.join(by_id, entry))
-                base = os.path.basename(link)
-                if base in seen:
+                target = os.path.realpath(os.path.join(by_id, entry))
+                base = os.path.basename(target)
+                if not base or base in seen:
                     continue
                 seen.add(base)
+                size_sectors = _read_sysfs(f"/sys/block/{base}/size")
+                size_bytes = int(size_sectors) * 512 if size_sectors.isdigit() else 0
                 friendly = re.sub(r"^usb-", "", entry).replace("_", " ")
-                devices.append({
-                    "name":         base,
-                    "number":       -1,
-                    "size":         "Unknown",
-                    "size_bytes":   0,
-                    "filesystem":   "Unknown",
-                    "drive_letter": "",
-                    "friendly":     friendly,
-                })
-            return devices
+                devices.append(
+                    USBDevice(
+                        name=base,
+                        device_path=target,
+                        friendly_name=friendly,
+                        size_bytes=size_bytes,
+                        size_display=format_bytes(size_bytes),
+                        write_protected=_read_sysfs(f"/sys/block/{base}/ro") == "1",
+                    )
+                )
+        except OSError:
+            pass
+        return devices
+
+    # ------------------------------------------------------------------
+    # Windows backend
+    # ------------------------------------------------------------------
+
+    def _get_windows_devices(self, include_usb_hdd: bool) -> List[USBDevice]:
+        filter_expr = "$_.BusType -eq 'USB'"
+        if not include_usb_hdd:
+            filter_expr = "($_.BusType -eq 'USB') -or ($_.MediaType -eq 'Removable Media')"
+        ps_script = (
+            f"Get-Disk | Where-Object {{ {filter_expr} }} | ForEach-Object {{"
+            "  $disk = $_;"
+            "  $part = Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue | Select-Object -First 1;"
+            "  $vol = if ($part) { Get-Volume -Partition $part -ErrorAction SilentlyContinue } else { $null };"
+            "  [PSCustomObject]@{"
+            "    Name = $disk.FriendlyName;"
+            "    Number = $disk.Number;"
+            "    SizeBytes = $disk.Size;"
+            "    FileSystem = if ($vol) { $vol.FileSystemType } else { '' };"
+            "    DriveLetter = if ($vol -and $vol.DriveLetter) { ($vol.DriveLetter + ':') } else { '' };"
+            "    IsReadOnly = $disk.IsReadOnly;"
+            "    PartStyle = $disk.PartitionStyle;"
+            "    Serial = $disk.SerialNumber;"
+            "    BusType = $disk.BusType;"
+            "  }"
+            "} | ConvertTo-Json -Depth 3"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                raw = json.loads(proc.stdout)
+                if isinstance(raw, dict):
+                    raw = [raw]
+                devices: List[USBDevice] = []
+                for item in raw:
+                    num = int(item.get("Number", -1))
+                    size_bytes = int(item.get("SizeBytes") or 0)
+                    friendly = str(item.get("Name") or f"Disk {num}").strip()
+                    devices.append(
+                        USBDevice(
+                            name=f"PhysicalDrive{num}",
+                            device_path=f"\\\\.\\PhysicalDrive{num}",
+                            friendly_name=friendly,
+                            size_bytes=size_bytes,
+                            size_display=format_bytes(size_bytes),
+                            filesystem=str(item.get("FileSystem") or "Unknown"),
+                            mount_point=str(item.get("DriveLetter") or ""),
+                            number=num,
+                            serial=str(item.get("Serial") or "").strip(),
+                            bus_type=str(item.get("BusType") or "USB"),
+                            write_protected=bool(item.get("IsReadOnly", False)),
+                            partition_style=str(item.get("PartStyle") or ""),
+                        )
+                    )
+                return devices
         except Exception as exc:
-            logger.warning(f"USBManager: disk-by-id fallback failed: {exc}")
-            return []
+            logger.debug(f"USBManager: PowerShell query failed: {exc}")
+        return []
 
+    # ------------------------------------------------------------------
+    # macOS backend
+    # ------------------------------------------------------------------
 
-    def _get_macos_devices(self) -> List[Dict[str, Any]]:
-        devices = self._diskutil_plist()
-        if devices:
-            return devices
-        devices = self._diskutil_plain()
-        if devices:
-            return devices
-        devices = self._volumes_fallback()
-        if devices:
-            return devices
-        return [self._error_device(
-            "No USB devices found. Check connections and permissions."
-        )]
-
-    def _diskutil_plist(self) -> List[Dict[str, Any]]:
+    def _get_macos_devices(self, include_usb_hdd: bool) -> List[USBDevice]:
         try:
             import plistlib
-            result = subprocess.run(
+
+            proc = subprocess.run(
                 ["diskutil", "list", "external", "-plist"],
-                capture_output=True, timeout=8
+                capture_output=True,
+                timeout=10,
             )
-            if result.returncode != 0 or not result.stdout:
+            if proc.returncode != 0 or not proc.stdout:
                 return []
-            pdata = plistlib.loads(result.stdout)
-            devices = []
-            for disk in pdata.get("AllDisksAndPartitions", []):
-                dev_id = disk.get("DeviceIdentifier", "")
-                info_result = subprocess.run(
+            plist_data = plistlib.loads(proc.stdout)
+            devices: List[USBDevice] = []
+            for disk in plist_data.get("AllDisksAndPartitions", []):
+                dev_id = disk.get("DeviceIdentifier")
+                if not dev_id:
+                    continue
+                info_proc = subprocess.run(
                     ["diskutil", "info", "-plist", dev_id],
-                    capture_output=True, timeout=8
+                    capture_output=True,
+                    timeout=10,
                 )
-                if info_result.returncode != 0 or not info_result.stdout:
+                if info_proc.returncode != 0 or not info_proc.stdout:
                     continue
-                info = plistlib.loads(info_result.stdout)
-                if not (info.get("Removable") or info.get("RemovableMedia")):
+                info = plistlib.loads(info_proc.stdout)
+                removable = bool(info.get("Removable") or info.get("RemovableMedia"))
+                bus = str(info.get("BusProtocol") or "")
+                if not removable and not (include_usb_hdd and "USB" in bus.upper()):
                     continue
-                total = info.get("TotalSize", 0)
-                devices.append({
-                    "name":           dev_id,
-                    "number":         -1,
-                    "size":           self._format_size(total),
-                    "size_bytes":     total,
-                    "filesystem":     info.get("FilesystemName", "Unknown"),
-                    "drive_letter":   info.get("MountPoint", ""),
-                    "write_protected": info.get("WritableMedia") is False,
-                    "serial":         info.get("IORegistryEntryName", ""),
-                })
-            return devices
-        except Exception as exc:
-            logger.warning(f"USBManager: diskutil plist failed: {exc}")
-            return []
-
-    def _diskutil_plain(self) -> List[Dict[str, Any]]:
-        try:
-            result = subprocess.run(
-                ["diskutil", "list", "external"],
-                capture_output=True, text=True, timeout=8
-            )
-            if result.returncode != 0:
-                return []
-            devices = []
-            for line in result.stdout.splitlines():
-                if not line.startswith("/dev/"):
-                    continue
-                dev = line.split()[0]
-                info = subprocess.run(
-                    ["diskutil", "info", dev],
-                    capture_output=True, text=True, timeout=8
+                total = int(info.get("TotalSize") or 0)
+                friendly = str(info.get("MediaName") or dev_id).strip()
+                devices.append(
+                    USBDevice(
+                        name=dev_id,
+                        device_path=f"/dev/{dev_id}",
+                        friendly_name=friendly,
+                        size_bytes=total,
+                        size_display=format_bytes(total),
+                        filesystem=str(info.get("FilesystemName") or "Unknown"),
+                        mount_point=str(info.get("MountPoint") or ""),
+                        bus_type=bus or "USB",
+                        removable=removable,
+                        write_protected=info.get("WritableMedia") is False,
+                    )
                 )
-                if info.returncode != 0:
-                    continue
-                d: Dict[str, Any] = {
-                    "name": dev.replace("/dev/", ""),
-                    "number": -1,
-                    "size": "Unknown",
-                    "size_bytes": 0,
-                    "filesystem": "Unknown",
-                    "drive_letter": "",
-                }
-                for iline in info.stdout.splitlines():
-                    if ":" not in iline:
-                        continue
-                    k, _, v = iline.partition(":")
-                    k, v = k.strip(), v.strip()
-                    if k == "Device / Media Name":
-                        d["name"] = v or d["name"]
-                    elif k == "Disk Size":
-                        d["size"] = v
-                    elif k in ("File System", "Type (Bundle)"):
-                        d["filesystem"] = v
-                    elif k == "Mount Point":
-                        d["drive_letter"] = v
-                devices.append(d)
             return devices
         except Exception as exc:
-            logger.warning(f"USBManager: diskutil plain failed: {exc}")
+            logger.debug(f"USBManager: macOS diskutil failed: {exc}")
             return []
 
-    def _volumes_fallback(self) -> List[Dict[str, Any]]:
-        try:
-            volumes_dir = "/Volumes"
-            if not os.path.exists(volumes_dir):
-                return []
-            devices = []
-            for vol in os.listdir(volumes_dir):
-                if vol in ("Macintosh HD", "Macintosh HD - Data"):
-                    continue
-                path = os.path.join(volumes_dir, vol)
-                try:
-                    st = os.statvfs(path)
-                    total = st.f_frsize * st.f_blocks
-                    size_str = self._format_size(total)
-                except OSError:
-                    total, size_str = 0, "Unknown"
-                devices.append({
-                    "name":         vol,
-                    "number":       -1,
-                    "size":         size_str,
-                    "size_bytes":   total,
-                    "filesystem":   "Unknown",
-                    "drive_letter": path,
-                })
-            return devices
-        except Exception as exc:
-            logger.warning(f"USBManager: Volumes fallback failed: {exc}")
-            return []
-
-
-    @staticmethod
-    def _format_size(size_bytes: int) -> str:
+    def _compute_size_warning(self, size_bytes: int) -> str:
         if size_bytes <= 0:
-            return "Unknown"
-        for unit in ("B", "KB", "MB", "GB", "TB"):
-            if size_bytes < 1024:
-                return f"{size_bytes:.2f} {unit}"
-            size_bytes /= 1024
-        return f"{size_bytes:.2f} PB"
-
-    @staticmethod
-    def _parse_size_bytes(size_str: str) -> int:
-        """Parse size string like '8.00 GB' into bytes."""
-        try:
-            m = re.match(r"([\d.]+)\s*(\w+)", size_str.strip())
-            if not m:
-                return 0
-            val = float(m.group(1))
-            unit = m.group(2).upper()
-            multipliers = {"B": 1, "KB": 1024, "MB": 1024**2,
-                           "GB": 1024**3, "TB": 1024**4}
-            return int(val * multipliers.get(unit, 0))
-        except Exception:
-            return 0
-
-    def _check_size_warning(self, dev: Dict[str, Any]) -> str:
-        sb = dev.get("size_bytes", 0)
-        if sb <= 0:
             return ""
-        if sb < self.MIN_SIZE_BYTES:
-            return "⚠ Drive may be too small (< 512 MB)"
-        if sb > self.MAX_SIZE_BYTES:
-            return "⚠ Unusually large drive — verify selection"
+        if size_bytes < self.MIN_RECOMMENDED_BYTES:
+            return "Drive capacity is below 512 MB and may be too small for most bootable images."
+        if size_bytes > self.LARGE_DRIVE_BYTES:
+            return "Drive capacity exceeds 2 TB; verify target selection carefully."
         return ""
-
-    @staticmethod
-    def _error_device(msg: str) -> Dict[str, Any]:
-        return {
-            "name":         msg,
-            "number":       -1,
-            "size":         "0 GB",
-            "size_bytes":   0,
-            "filesystem":   "Unknown",
-            "drive_letter": "",
-            "error":        msg,
-        }

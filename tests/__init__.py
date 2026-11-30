@@ -1,3 +1,1 @@
-"""
-Tests for SmartBoot - unit and integration tests
-"""
+"""SmartBoot unit test suite."""

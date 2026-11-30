@@ -1,9 +1,6 @@
-"""
-Boot sector management package for SmartBoot.
+"""Cross-platform boot sector and bootloader installation backends."""
 
-This package handles writing boot sectors to USB devices for different operating systems.
-"""
+from core.boot_sector.base import BaseBootSector
+from core.boot_sector.manager import BootSectorManager
 
-from .manager import BootSectorManager
-
-__all__ = ['BootSectorManager']
+__all__ = ["BaseBootSector", "BootSectorManager"]

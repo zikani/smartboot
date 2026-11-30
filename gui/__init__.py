@@ -1,3 +1,1 @@
-"""
-GUI components for SmartBoot
-"""
+"""PyQt5 GUI package for SmartBoot."""

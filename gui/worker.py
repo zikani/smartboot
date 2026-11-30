@@ -1,294 +1,266 @@
 """
-Worker thread for SmartBoot (Enhanced)
-
-Stages:
-    1. Pre-flight checks (write-protect, size)
-    2. DiskFormatter.format_disk()
-    3. ImageWriter.write_iso() or write_disk_image()
-    4. BootSectorManager.write_boot_sector()
-    5. (optional) Checksum verification
-    6. (optional) Persistence overlay setup
-
-Signals:
-    progress(int, str)   – percent + human message
-    finished(bool, str)  – success flag + final message
-    stage_changed(str)   – current stage name
+Background QThread workers for non-blocking USB enumeration, ISO inspection,
+streaming checksum computation, and bootable USB creation.
 """
 
+from __future__ import annotations
+
 import os
-import threading
+import shutil
+import subprocess
+from typing import Callable, Optional
+
 from PyQt5.QtCore import QThread, pyqtSignal
 
-
-class CreationWorker(QThread):
-    progress     = pyqtSignal(int, str)
-    finished     = pyqtSignal(bool, str)
-    stage_changed = pyqtSignal(str)
-
-    STAGES = [
-        "Pre-flight",
-        "Format",
-        "Write ISO",
-        "Boot Sector",
-        "Verify",
-        "Done",
-    ]
-
-    def __init__(
-        self,
-        formatter,
-        writer,
-        boot_manager,
-        iso_manager,
-        device: dict,
-        iso_path: str,
-        options: dict,
-        parent=None,
-    ):
-        super().__init__(parent)
-        self._formatter    = formatter
-        self._writer       = writer
-        self._boot_manager = boot_manager
-        self._iso_manager  = iso_manager
-        self._device       = device
-        self._iso_path     = iso_path
-        self._options      = options
-        self._cancelled    = False
-
-    def cancel(self) -> None:
-        self._cancelled = True
-        try:
-            self._writer.cancel()
-        except Exception:
-            pass
-
-
-    def run(self) -> None:
-        try:
-            self._run_pipeline()
-        except Exception as exc:
-            self.finished.emit(False, f"Unexpected error: {exc}")
-
-    def _run_pipeline(self) -> None:
-        device  = dict(self._device)
-        options = self._options
-
-        self.stage_changed.emit("Pre-flight")
-        self._emit(0, "Running pre-flight checks…")
-
-        if device.get("write_protected"):
-            self.finished.emit(False, "Device is write-protected. "
-                               "Remove the write-protect switch and retry.")
-            return
-
-        if self._cancelled:
-            self.finished.emit(False, "Cancelled.")
-            return
-
-        try:
-            iso_size = os.path.getsize(self._iso_path)
-            dev_size = device.get("size_bytes", 0)
-            if dev_size and iso_size > dev_size:
-                self.finished.emit(
-                    False,
-                    f"ISO ({iso_size // (1024**3):.1f} GB) is larger than "
-                    f"the device ({dev_size // (1024**3):.1f} GB)."
-                )
-                return
-        except Exception:
-            pass
-
-        self._emit(5, "Pre-flight checks passed.")
-
-        self.stage_changed.emit("Format")
-        self._emit(5, "Formatting USB drive…")
-
-        ok, drive_path = self._formatter.format_disk(
-            device,
-            options["filesystem"],
-            options.get("label", "SMARTBOOT"),
-            options["partition_scheme"],
-            options.get("quick_format", True),
-            self._scale_cb(5, 25),
-            bad_block_check=options.get("bad_block_check", False),
-            cluster_size=options.get("cluster_size"),
-        )
-
-        if not ok:
-            self.finished.emit(False, "Failed to format USB drive.")
-            return
-
-        if drive_path:
-            device["drive_letter"] = drive_path
-
-        self._emit(25, "USB drive formatted.")
-        if self._cancelled:
-            self.finished.emit(False, "Cancelled after formatting.")
-            return
-
-        self.stage_changed.emit("Write ISO")
-        direct_write = options.get("direct_write", False)
-
-        if direct_write:
-            self._emit(26, "Writing ISO directly to device…")
-            ok = self._writer.write_disk_image(
-                self._iso_path,
-                device.get("name", ""),
-                self._scale_cb(26, 88),
-                verify=options.get("verify", False),
-            )
-            if ok:
-                self.finished.emit(True, "USB drive created successfully!")
-            else:
-                self.finished.emit(False, "Direct write failed.")
-            return
-
-        self._emit(26, "Writing ISO files to USB…")
-        iso_type = options.get("iso_type", "auto")
-        ok = self._writer.write_iso(
-            self._iso_path,
-            device.get("drive_letter", ""),
-            iso_type,
-            True,
-            self._scale_cb(26, 68),
-            verify=False,
-        )
-
-        if not ok:
-            self.finished.emit(False, "Failed to write ISO to USB drive.")
-            return
-
-        self._emit(68, "ISO written. Installing boot sector…")
-        if self._cancelled:
-            self.finished.emit(False, "Cancelled before boot sector.")
-            return
-
-        self.stage_changed.emit("Boot Sector")
-        options_with_iso = dict(options)
-        options_with_iso["iso_path"] = self._iso_path
-
-        ok = self._boot_manager.write_boot_sector(
-            device,
-            options_with_iso,
-            self._scale_cb(68, 88),
-        )
-
-        if not ok:
-            self.finished.emit(
-                False,
-                "Files written but boot sector installation failed. "
-                "The drive may still boot depending on the ISO type."
-            )
-            return
-
-        if options.get("verify", False) and not self._cancelled:
-            self.stage_changed.emit("Verify")
-            self._emit(88, "Verifying written files…")
-            drive = device.get("drive_letter", "")
-            errors = self._spot_verify(drive)
-            if errors:
-                self._emit(95, f"Verify: {errors} issue(s) found (non-fatal)")
-            else:
-                self._emit(95, "Verification passed.")
-
-        if options.get("persistent_size_mb", 0) > 0 and not self._cancelled:
-            self._emit(96, "Setting up persistence overlay…")
-            self._setup_persistence(
-                device.get("drive_letter", ""),
-                options["persistent_size_mb"],
-            )
-
-        self.stage_changed.emit("Done")
-        self._emit(100, "USB drive created successfully!")
-        self.finished.emit(True, "USB drive created successfully!")
-
-
-    def _spot_verify(self, drive: str) -> int:
-        if not drive or not os.path.isdir(drive):
-            return 0
-        errors = 0
-        try:
-            for root, _, files in os.walk(drive):
-                for fname in files:
-                    fpath = os.path.join(root, fname)
-                    try:
-                        with open(fpath, "rb") as f:
-                            f.read(4096)
-                    except Exception:
-                        errors += 1
-        except Exception:
-            pass
-        return errors
-
-
-    def _setup_persistence(self, drive: str, size_mb: int) -> None:
-        """Create a casper-rw file for Ubuntu/Debian live persistence."""
-        try:
-            casper_rw = os.path.join(drive, "casper-rw")
-            if os.path.exists(casper_rw):
-                return
-            import subprocess
-            subprocess.run(
-                ["dd", "if=/dev/zero", f"of={casper_rw}",
-                 "bs=1M", f"count={size_mb}"],
-                capture_output=True, timeout=300
-            )
-            subprocess.run(
-                ["sudo", "mkfs.ext4", "-L", "casper-rw", casper_rw],
-                capture_output=True, timeout=120
-            )
-        except Exception as exc:
-            import logging
-            logging.getLogger("smartboot").warning(
-                f"Persistence setup failed: {exc}"
-            )
-
-
-    def _emit(self, pct: int, msg: str) -> None:
-        self.progress.emit(pct, msg)
+from core.boot_sector.manager import BootSectorManager
+from core.disk_formatter import DiskFormatter
+from core.image_writer import ImageWriter
+from core.iso_manager import ISOManager
+from core.models import BootSelection, USBDevice, WriteJobOptions, WriteMode
+from core.usb_manager import USBManager
+from utils.logger import default_logger as logger
 
 
 class DeviceRefreshWorker(QThread):
-    """Worker thread for refreshing USB device list."""
     devices_loaded = pyqtSignal(list)
     error = pyqtSignal(str)
 
-    def __init__(self, usb_manager, parent=None):
+    def __init__(self, usb_manager: USBManager, include_usb_hdd: bool = False, parent=None):
         super().__init__(parent)
         self._usb_manager = usb_manager
+        self._include_usb_hdd = include_usb_hdd
 
-    def run(self):
+    def run(self) -> None:
         try:
-            devices = self._usb_manager.get_devices()
+            devices = self._usb_manager.get_devices(include_usb_hdd=self._include_usb_hdd)
             self.devices_loaded.emit(devices)
         except Exception as exc:
             self.error.emit(str(exc))
 
 
-class IsoLoadWorker(QThread):
-    """Worker thread for loading ISO information."""
-    iso_loaded = pyqtSignal(dict)
+class IsoInspectWorker(QThread):
+    iso_loaded = pyqtSignal(object)
     error = pyqtSignal(str)
 
-    def __init__(self, iso_manager, iso_path, parent=None):
+    def __init__(self, iso_manager: ISOManager, path: str, parent=None):
         super().__init__(parent)
         self._iso_manager = iso_manager
-        self._iso_path = iso_path
+        self._path = path
 
-    def run(self):
+    def run(self) -> None:
         try:
-            iso_info = self._iso_manager.get_iso_info(self._iso_path)
-            self.iso_loaded.emit(iso_info)
+            info = self._iso_manager.inspect_image(self._path)
+            self.iso_loaded.emit(info)
         except Exception as exc:
             self.error.emit(str(exc))
 
-    def _scale_cb(self, lo: int, hi: int):
+
+class ChecksumWorker(QThread):
+    progress = pyqtSignal(int, str)
+    completed = pyqtSignal(object)
+    error = pyqtSignal(str)
+
+    def __init__(self, iso_manager: ISOManager, path: str, parent=None):
+        super().__init__(parent)
+        self._iso_manager = iso_manager
+        self._path = path
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            result = self._iso_manager.compute_all_checksums(
+                self._path,
+                progress_cb=lambda pct, msg: self.progress.emit(pct, msg),
+                cancel_flag=lambda: self._cancelled,
+            )
+            self.completed.emit(result)
+        except InterruptedError as exc:
+            self.error.emit(str(exc))
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class CreationWorker(QThread):
+    """Executes the full Rufus-equivalent USB creation pipeline."""
+
+    progress = pyqtSignal(int, str)
+    stage_changed = pyqtSignal(str)
+    finished = pyqtSignal(bool, str)
+
+    STAGES = ["Pre-flight", "Format", "Write Image", "Boot Sector", "Verify", "Done"]
+
+    def __init__(
+        self,
+        formatter: DiskFormatter,
+        writer: ImageWriter,
+        boot_manager: BootSectorManager,
+        device: USBDevice,
+        options: WriteJobOptions,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._formatter = formatter
+        self._writer = writer
+        self._boot_manager = boot_manager
+        self._device = device
+        self._options = options
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        self._writer.cancel()
+
+    def _scale_cb(self, lo: int, hi: int) -> Callable[[int, str], None]:
         span = hi - lo
 
         def cb(pct: int, msg: str) -> None:
-            if self._cancelled:
-                return
-            mapped = lo + int(pct * span / 100)
-            self.progress.emit(mapped, msg)
+            if not self._cancelled:
+                self.progress.emit(lo + int(pct * span / 100), msg)
 
         return cb
+
+    def run(self) -> None:
+        mount_dir = ""
+        created_tmp_mount = False
+        try:
+            self.stage_changed.emit("Pre-flight")
+            self.progress.emit(2, "Validating target device and image…")
+
+            if self._device.write_protected:
+                self.finished.emit(False, "Target device is write-protected.")
+                return
+
+            if self._options.boot_selection == BootSelection.ISO_OR_IMAGE:
+                if not self._options.iso_path or not os.path.isfile(self._options.iso_path):
+                    self.finished.emit(False, "Selected ISO/image file does not exist.")
+                    return
+                iso_size = os.path.getsize(self._options.iso_path)
+                if self._device.size_bytes and iso_size > self._device.size_bytes:
+                    self.finished.emit(
+                        False,
+                        "Selected image is larger than the target USB drive capacity.",
+                    )
+                    return
+
+            if self._cancelled:
+                self.finished.emit(False, "Cancelled.")
+                return
+
+            # DD mode: optionally run bad-block check then write raw image directly
+            if (
+                self._options.boot_selection == BootSelection.ISO_OR_IMAGE
+                and self._options.write_mode == WriteMode.DD
+            ):
+                if self._options.format_options.bad_block_check:
+                    self.stage_changed.emit("Format")
+                    rep = self._formatter.check_bad_blocks(
+                        self._device.device_path,
+                        passes=self._options.format_options.bad_block_passes,
+                        progress_cb=self._scale_cb(5, 25),
+                        cancel_flag=lambda: self._cancelled,
+                    )
+                    if not rep.passed:
+                        self.finished.emit(False, rep.message)
+                        return
+
+                self.stage_changed.emit("Write Image")
+                ok, msg = self._writer.write_dd_image(
+                    self._options.iso_path,
+                    self._device.device_path,
+                    progress_cb=self._scale_cb(25, 95),
+                    verify=self._options.verify_after_write,
+                )
+                if not ok:
+                    self.finished.emit(False, msg)
+                    return
+                self.stage_changed.emit("Done")
+                self.progress.emit(100, "READY")
+                self.finished.emit(True, "DD image written successfully.")
+                return
+
+            # ISO / FreeDOS / Non-bootable / Syslinux / GRUB2 mode
+            self.stage_changed.emit("Format")
+            self.progress.emit(5, "Partitioning and formatting device…")
+            ok, mount_dir, err = self._formatter.format_disk(
+                self._device,
+                self._options.format_options,
+                persistent_size_mb=self._options.persistent_size_mb,
+                progress_cb=self._scale_cb(5, 35),
+                cancel_flag=lambda: self._cancelled,
+            )
+            if not ok:
+                self.finished.emit(False, err or "Formatting failed.")
+                return
+            created_tmp_mount = bool(mount_dir and mount_dir.startswith("/tmp"))
+
+            if self._cancelled:
+                self.finished.emit(False, "Cancelled after formatting.")
+                return
+
+            if self._options.boot_selection == BootSelection.ISO_OR_IMAGE:
+                self.stage_changed.emit("Write Image")
+                self.progress.emit(35, "Extracting image files to USB drive…")
+                ok, msg = self._writer.write_iso_files(
+                    self._options.iso_path,
+                    mount_dir,
+                    progress_cb=self._scale_cb(35, 80),
+                    windows_customize=self._options.windows_customize,
+                )
+                if not ok:
+                    self.finished.emit(False, msg)
+                    return
+
+            if self._cancelled:
+                self.finished.emit(False, "Cancelled before boot sector setup.")
+                return
+
+            self.stage_changed.emit("Boot Sector")
+            self.progress.emit(80, "Installing bootloader…")
+            ok, boot_msg = self._boot_manager.write_boot_sector(
+                self._device,
+                mount_dir,
+                self._options,
+                progress_cb=self._scale_cb(80, 92),
+            )
+            if not ok:
+                self.finished.emit(False, f"Bootloader step failed: {boot_msg}")
+                return
+
+            if self._options.verify_after_write and mount_dir and os.path.isdir(mount_dir):
+                self.stage_changed.emit("Verify")
+                self.progress.emit(92, "Verifying written files…")
+                bad = self._spot_verify(mount_dir)
+                if bad > 0:
+                    self.finished.emit(False, f"Verification found {bad} unreadable file(s).")
+                    return
+
+            self.stage_changed.emit("Done")
+            self.progress.emit(100, "Creation complete.")
+            self.finished.emit(True, "Bootable USB drive created successfully.")
+        except Exception as exc:
+            logger.exception(f"CreationWorker error: {exc}")
+            self.finished.emit(False, f"Unexpected error: {exc}")
+        finally:
+            if created_tmp_mount and mount_dir and os.path.isdir(mount_dir):
+                try:
+                    subprocess.run(["sync"], capture_output=True, timeout=15)
+                    subprocess.run(["umount", mount_dir], capture_output=True, timeout=15)
+                    shutil.rmtree(mount_dir, ignore_errors=True)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _spot_verify(root_dir: str) -> int:
+        errors = 0
+        for root, _, files in os.walk(root_dir):
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    with open(fpath, "rb") as f:
+                        f.read(4096)
+                except OSError:
+                    errors += 1
+        return errors
