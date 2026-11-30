@@ -1,5 +1,6 @@
 """Core backend modules for SmartBoot."""
 
+from core.config import AppSettings, SettingsStore
 from core.models import (
     BadBlockReport,
     BootSelection,
@@ -17,6 +18,7 @@ from core.models import (
 )
 
 __all__ = [
+    "AppSettings",
     "BadBlockReport",
     "BootSelection",
     "ChecksumResult",
@@ -24,6 +26,7 @@ __all__ = [
     "FormatOptions",
     "ISOInfo",
     "PartitionScheme",
+    "SettingsStore",
     "TargetSystem",
     "USBDevice",
     "WindowsCustomizeOptions",

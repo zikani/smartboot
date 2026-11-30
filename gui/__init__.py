@@ -1,1 +1,1 @@
-"""PyQt5 GUI package for SmartBoot."""
+"""PyQt6 GUI package for SmartBoot."""

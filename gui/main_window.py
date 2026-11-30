@@ -1,27 +1,25 @@
 """
-SmartBoot Main Window — Rufus-structured UI and full workflow orchestration.
+SmartBoot Main Window (PyQt6) — Rufus-structured UI and full backend orchestration.
 """
 
 from __future__ import annotations
 
 import os
-from typing import Dict, List, Optional
+from typing import List, Optional
 
-from PyQt5.QtCore import Qt, QSize, QTimer
-from PyQt5.QtGui import QDragEnterEvent, QDropEvent, QFont
-from PyQt5.QtWidgets import (
-    QAction,
+from PyQt6.QtCore import Qt, QSize, QTimer
+from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent, QFont
+from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
-    QFormLayout,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
-    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -32,8 +30,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from core.version import __version__
 from core.boot_sector.manager import BootSectorManager
+from core.config import AppSettings, SettingsStore
 from core.disk_formatter import DiskFormatter
 from core.image_writer import ImageWriter
 from core.iso_manager import ISOManager
@@ -51,6 +49,7 @@ from core.models import (
     WriteMode,
 )
 from core.usb_manager import USBManager
+from core.version import __version__
 from gui.dialogs import (
     AboutDialog,
     ChecksumDialog,
@@ -85,13 +84,15 @@ _BOOT_SELECTIONS = [
 
 
 class MainWindow(QMainWindow):
-    """Rufus-inspired main window for SmartBoot."""
+    """Rufus-inspired PyQt6 main window for SmartBoot."""
 
     def __init__(self) -> None:
         super().__init__()
         self.setAcceptDrops(True)
 
-        # Core managers
+        # Settings & Core managers
+        self._settings_store = SettingsStore()
+        self._settings: AppSettings = self._settings_store.load()
         self.usb_manager = USBManager()
         self.iso_manager = ISOManager()
         self.formatter = DiskFormatter()
@@ -103,7 +104,7 @@ class MainWindow(QMainWindow):
         self.selected_device: Optional[USBDevice] = None
         self.selected_iso_path: str = ""
         self.iso_info: Optional[ISOInfo] = None
-        self._dark_mode: bool = False
+        self._dark_mode: bool = self._settings.dark_mode
         self._worker: Optional[CreationWorker] = None
         self._refresh_worker: Optional[DeviceRefreshWorker] = None
         self._iso_worker: Optional[IsoInspectWorker] = None
@@ -111,18 +112,14 @@ class MainWindow(QMainWindow):
 
         self._build_menu()
         self._build_ui()
+        self._restore_settings()
         self._apply_theme()
         self._sync_boot_controls()
         self.refresh_devices()
 
-        # Auto-poll device count every 4 seconds without stealing focus
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._silent_poll_devices)
         self._poll_timer.start(4000)
-
-    # ------------------------------------------------------------------
-    # Drag-and-drop ISO/IMG
-    # ------------------------------------------------------------------
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
@@ -176,13 +173,16 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(log_act)
 
         view_menu = mb.addMenu("&View")
-        self._theme_action = QAction("Switch to &Dark Mode", self)
+        self._theme_action = QAction(
+            "Switch to &Light Mode" if self._dark_mode else "Switch to &Dark Mode",
+            self,
+        )
         self._theme_action.triggered.connect(self._toggle_theme)
         view_menu.addAction(self._theme_action)
 
         help_menu = mb.addMenu("&Help")
         about_act = QAction("&About SmartBoot", self)
-        about_act.triggered.connect(lambda: AboutDialog(self).exec_())
+        about_act.triggered.connect(lambda: AboutDialog(self).exec())
         help_menu.addAction(about_act)
 
     def _populate_recent_menu(self) -> None:
@@ -240,9 +240,9 @@ class MainWindow(QMainWindow):
         logo = QLabel()
         logo.setPixmap(get_icon("app_logo", 30).pixmap(30, 30))
 
-        title = QLabel(f"SmartBoot")
+        title = QLabel("SmartBoot")
         title.setObjectName("headerTitle")
-        title.setFont(QFont("Sans", 15, QFont.Bold))
+        title.setFont(QFont("Sans", 15, QFont.Weight.Bold))
 
         ver = QLabel(f"v{__version__}")
         ver.setObjectName("versionBadge")
@@ -254,7 +254,7 @@ class MainWindow(QMainWindow):
         row.addStretch()
 
         self._theme_btn = QToolButton()
-        self._theme_btn.setIcon(get_icon("dark_mode", 20))
+        self._theme_btn.setIcon(get_icon("light_mode" if self._dark_mode else "dark_mode", 20))
         self._theme_btn.setIconSize(QSize(20, 20))
         self._theme_btn.setToolTip("Toggle Dark / Light Theme")
         self._theme_btn.clicked.connect(self._toggle_theme)
@@ -267,7 +267,6 @@ class MainWindow(QMainWindow):
         vbox = QVBoxLayout(grp)
         vbox.setSpacing(6)
 
-        # Device row
         vbox.addWidget(QLabel("Device"))
         dev_row = QHBoxLayout()
         self.device_combo = QComboBox()
@@ -289,7 +288,6 @@ class MainWindow(QMainWindow):
         self.device_warn_lbl.setVisible(False)
         vbox.addWidget(self.device_warn_lbl)
 
-        # Boot selection row
         vbox.addWidget(QLabel("Boot selection"))
         boot_row = QHBoxLayout()
         self.boot_combo = QComboBox()
@@ -338,7 +336,7 @@ class MainWindow(QMainWindow):
         pers_lay.setSpacing(3)
         pers_lay.addWidget(QLabel("Persistent partition size"))
         pers_row = QHBoxLayout()
-        self.persist_slider = QSlider(Qt.Horizontal)
+        self.persist_slider = QSlider(Qt.Orientation.Horizontal)
         self.persist_slider.setRange(0, 32768)
         self.persist_slider.setSingleStep(256)
         self.persist_spin = QSpinBox()
@@ -353,7 +351,7 @@ class MainWindow(QMainWindow):
         self.persist_widget.setVisible(False)
         vbox.addWidget(self.persist_widget)
 
-        # Partition scheme & Target system side-by-side (matching Rufus)
+        # Partition scheme & Target system side-by-side
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(3)
@@ -388,7 +386,7 @@ class MainWindow(QMainWindow):
         adv_d_lay.setSpacing(4)
 
         self.list_hdd_chk = QCheckBox("List USB Hard Drives")
-        self.list_hdd_chk.toggled.connect(lambda _: self.refresh_devices())
+        self.list_hdd_chk.toggled.connect(self._on_list_hdd_toggled)
         self.fix_old_bios_chk = QCheckBox("Add fixes for old BIOSes (extra partition, align, etc.)")
 
         bios_id_row = QHBoxLayout()
@@ -396,6 +394,7 @@ class MainWindow(QMainWindow):
         self.use_rufus_mbr_chk.setChecked(True)
         self.bios_id_combo = QComboBox()
         self.bios_id_combo.addItems(["0x80 (Default)", "0x81", "0x82"])
+        self.use_rufus_mbr_chk.toggled.connect(self.bios_id_combo.setEnabled)
         bios_id_row.addWidget(self.use_rufus_mbr_chk)
         bios_id_row.addWidget(self.bios_id_combo)
         bios_id_row.addStretch()
@@ -436,7 +435,6 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.cluster_combo, 1, 1)
         vbox.addLayout(grid)
 
-        # Collapsible Advanced Format Options
         self.adv_fmt_toggle = QPushButton("▸ Show advanced format options")
         self.adv_fmt_toggle.setObjectName("expanderBtn")
         self.adv_fmt_toggle.setCheckable(True)
@@ -510,7 +508,7 @@ class MainWindow(QMainWindow):
         self.about_btn.setIcon(get_icon("about", 18))
         self.about_btn.setToolTip("About SmartBoot")
         self.about_btn.setFixedSize(32, 32)
-        self.about_btn.clicked.connect(lambda: AboutDialog(self).exec_())
+        self.about_btn.clicked.connect(lambda: AboutDialog(self).exec())
 
         row.addWidget(self.log_btn)
         row.addWidget(self.about_btn)
@@ -531,6 +529,42 @@ class MainWindow(QMainWindow):
         return row
 
     # ------------------------------------------------------------------
+    # Settings persistence
+    # ------------------------------------------------------------------
+
+    def _restore_settings(self) -> None:
+        self.list_hdd_chk.blockSignals(True)
+        self.list_hdd_chk.setChecked(self._settings.list_usb_hdd)
+        self.list_hdd_chk.blockSignals(False)
+
+        self.fix_old_bios_chk.setChecked(self._settings.fix_old_bios)
+        self.use_rufus_mbr_chk.setChecked(self._settings.use_rufus_mbr)
+        self.bios_id_combo.setEnabled(self._settings.use_rufus_mbr)
+        for i in range(self.bios_id_combo.count()):
+            if self.bios_id_combo.itemText(i).startswith(self._settings.rufus_mbr_bios_id):
+                self.bios_id_combo.setCurrentIndex(i)
+                break
+
+        self.quick_fmt_chk.setChecked(self._settings.quick_format)
+        self.ext_label_chk.setChecked(self._settings.extended_label_icon)
+        self.verify_chk.setChecked(self._settings.verify_after_write)
+
+    def _save_settings(self) -> None:
+        self._settings.dark_mode = self._dark_mode
+        self._settings.list_usb_hdd = self.list_hdd_chk.isChecked()
+        self._settings.fix_old_bios = self.fix_old_bios_chk.isChecked()
+        self._settings.use_rufus_mbr = self.use_rufus_mbr_chk.isChecked()
+        self._settings.rufus_mbr_bios_id = self.bios_id_combo.currentText().split()[0]
+        self._settings.quick_format = self.quick_fmt_chk.isChecked()
+        self._settings.extended_label_icon = self.ext_label_chk.isChecked()
+        self._settings.verify_after_write = self.verify_chk.isChecked()
+        self._settings_store.save(self._settings)
+
+    def _on_list_hdd_toggled(self, _: bool) -> None:
+        self._save_settings()
+        self.refresh_devices()
+
+    # ------------------------------------------------------------------
     # Theme
     # ------------------------------------------------------------------
 
@@ -541,6 +575,7 @@ class MainWindow(QMainWindow):
         self._theme_action.setText(
             "Switch to &Light Mode" if self._dark_mode else "Switch to &Dark Mode"
         )
+        self._save_settings()
 
     def _apply_theme(self) -> None:
         if self._dark_mode:
@@ -676,9 +711,8 @@ class MainWindow(QMainWindow):
     def _on_target_changed(self) -> None:
         target = self.target_combo.currentData()
         self.scheme_combo.blockSignals(True)
-        if target in (TargetSystem.UEFI, TargetSystem.DUAL):
-            if target == TargetSystem.UEFI:
-                self._set_combo_by_data(self.scheme_combo, PartitionScheme.GPT)
+        if target == TargetSystem.UEFI:
+            self._set_combo_by_data(self.scheme_combo, PartitionScheme.GPT)
         elif target == TargetSystem.BIOS:
             self._set_combo_by_data(self.scheme_combo, PartitionScheme.MBR)
         self.scheme_combo.blockSignals(False)
@@ -832,13 +866,16 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _browse_iso(self) -> None:
+        start_dir = self._settings.last_iso_dir if os.path.isdir(self._settings.last_iso_dir) else ""
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select ISO or Disk Image",
-            "",
+            start_dir,
             "Disk Images (*.iso *.img *.bin *.raw);;All Files (*)",
         )
         if path:
+            self._settings.last_iso_dir = os.path.dirname(path)
+            self._save_settings()
             self._load_iso(path)
 
     def _load_iso(self, path: str) -> None:
@@ -864,6 +901,8 @@ class MainWindow(QMainWindow):
         flags = []
         if info.is_hybrid:
             flags.append("ISOHybrid")
+        if info.is_joliet:
+            flags.append("Joliet")
         if info.has_bios_boot:
             flags.append("BIOS")
         if info.has_efi_boot:
@@ -875,7 +914,6 @@ class MainWindow(QMainWindow):
             f"{info.filename} • {info.size_display} • {info.os_type}{badge}"
         )
 
-        # Apply Rufus recommendations
         self._set_combo_by_data(self.scheme_combo, info.recommended_scheme)
         self._set_combo_by_data(self.target_combo, info.recommended_target)
         self._populate_filesystems()
@@ -928,16 +966,13 @@ class MainWindow(QMainWindow):
                 write_mode = WriteMode.DD
             elif self.iso_info.is_hybrid:
                 dlg = WriteModeDialog(self.iso_info.filename, self)
-                if dlg.exec_() != WriteModeDialog.Accepted:
+                if dlg.exec() != QDialog.DialogCode.Accepted:
                     return
                 write_mode = dlg.selected_mode()
 
-            if (
-                write_mode == WriteMode.ISO
-                and self.iso_info.os_type == "Windows"
-            ):
+            if write_mode == WriteMode.ISO and self.iso_info.os_type == "Windows":
                 wue = WindowsExperienceDialog(self)
-                if wue.exec_() != WindowsExperienceDialog.Accepted:
+                if wue.exec() != QDialog.DialogCode.Accepted:
                     return
                 win_cust = wue.get_options()
 
@@ -947,12 +982,13 @@ class MainWindow(QMainWindow):
             f"WARNING: ALL DATA ON DEVICE '{dev.friendly_name}' ({dev.size_display}) "
             f"[{dev.device_path}] WILL BE DESTROYED.\n\n"
             "To continue with this operation, click OK. To quit click CANCEL.",
-            QMessageBox.Ok | QMessageBox.Cancel,
-            QMessageBox.Cancel,
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
         )
-        if reply != QMessageBox.Ok:
+        if reply != QMessageBox.StandardButton.Ok:
             return
 
+        self._save_settings()
         job = self._collect_job_options(write_mode, win_cust)
         self._set_working(True)
         self._worker = CreationWorker(
@@ -972,10 +1008,16 @@ class MainWindow(QMainWindow):
         self, write_mode: WriteMode, win_cust: WindowsCustomizeOptions
     ) -> WriteJobOptions:
         bios_id = self.bios_id_combo.currentText().split()[0]
+        fs = self.fs_combo.currentData()
+        target = self.target_combo.currentData()
+        uefi_ntfs = fs == FileSystemType.NTFS and target in (
+            TargetSystem.UEFI,
+            TargetSystem.DUAL,
+        )
         fmt = FormatOptions(
             partition_scheme=self.scheme_combo.currentData(),
-            target_system=self.target_combo.currentData(),
-            filesystem=self.fs_combo.currentData(),
+            target_system=target,
+            filesystem=fs,
             volume_label=self.label_edit.text().strip() or "SMARTBOOT",
             cluster_size=self.cluster_combo.currentData(),
             quick_format=self.quick_fmt_chk.isChecked(),
@@ -983,8 +1025,11 @@ class MainWindow(QMainWindow):
             bad_block_check=self.bad_block_chk.isChecked(),
             bad_block_passes=int(self.bb_passes_combo.currentData() or 1),
             fix_old_bios=self.fix_old_bios_chk.isChecked(),
+            use_rufus_mbr=self.use_rufus_mbr_chk.isChecked(),
             rufus_mbr_bios_id=bios_id,
+            uefi_ntfs_helper=uefi_ntfs,
         )
+        p_label = self.iso_info.persistence_label if self.iso_info else "writable"
         return WriteJobOptions(
             boot_selection=self.boot_combo.currentData(),
             iso_path=self.selected_iso_path,
@@ -992,6 +1037,7 @@ class MainWindow(QMainWindow):
             windows_image_option=self.win_opt_combo.currentData(),
             windows_customize=win_cust,
             persistent_size_mb=self.persist_spin.value() if self.persist_widget.isVisible() else 0,
+            persistence_label=p_label,
             verify_after_write=self.verify_chk.isChecked(),
             format_options=fmt,
         )
@@ -1002,10 +1048,10 @@ class MainWindow(QMainWindow):
                 self,
                 "Cancel Operation",
                 "Cancelling now may leave the drive in an unusable state.\nCancel anyway?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
             )
-            if reply == QMessageBox.Yes:
+            if reply == QMessageBox.StandardButton.Yes:
                 self._worker.cancel()
                 self.status_lbl.setText("Cancelling…")
                 self.close_btn.setEnabled(False)
@@ -1055,16 +1101,12 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "SmartBoot", msg)
 
-    # ------------------------------------------------------------------
-    # Dialog helpers
-    # ------------------------------------------------------------------
-
     def _open_checksum_dialog(self) -> None:
         if not self.selected_iso_path or not os.path.isfile(self.selected_iso_path):
             QMessageBox.information(self, "Checksums", "Select an ISO or image file first.")
             return
         dlg = ChecksumDialog(self.iso_manager, self.selected_iso_path, self)
-        dlg.exec_()
+        dlg.exec()
 
     def _show_log_dialog(self) -> None:
         self._log_dialog.show()
@@ -1083,6 +1125,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             self._on_close_or_cancel()
             return
+        self._save_settings()
         self._poll_timer.stop()
         if self._refresh_worker and self._refresh_worker.isRunning():
             self._refresh_worker.wait(1500)

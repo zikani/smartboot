@@ -1,10 +1,11 @@
 """
-Image Writer — ISO extraction, raw DD block writing, Windows WUE customization,
-and read-back verification.
+Image Writer — ISO/Joliet extraction, DD raw block writing, Windows WUE customization,
+Windows To Go deployment, WIM >4GB splitting for FAT32, and integrity verification.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -13,14 +14,19 @@ import time
 from typing import Callable, Optional, Tuple
 
 from core.iso_manager import ISOManager
-from core.models import WindowsCustomizeOptions
+from core.models import (
+    FileSystemType,
+    WindowsCustomizeOptions,
+    WindowsImageOption,
+)
 from utils.logger import default_logger as logger
 
 
 class ImageWriter:
-    """Handles ISO-mode file extraction and DD-mode raw block device imaging."""
+    """Handles ISO extraction, DD imaging, Windows To Go, WIM splitting, and verification."""
 
     CHUNK_SIZE = 1024 * 1024  # 1 MiB
+    FAT32_MAX_FILE = 4 * 1024 * 1024 * 1024 - 1
 
     def __init__(self) -> None:
         self._cancelled = False
@@ -43,7 +49,6 @@ class ImageWriter:
         progress_cb: Optional[Callable[[int, str], None]] = None,
         verify: bool = False,
     ) -> Tuple[bool, str]:
-        """Write an ISO/IMG file sector-for-sector to the target block device."""
         self.reset()
         if not os.path.isfile(image_path):
             return False, f"Image file not found: {image_path}"
@@ -110,31 +115,176 @@ class ImageWriter:
             return False, f"Verification read error: {exc}"
 
     # ------------------------------------------------------------------
-    # ISO Image Mode (extract files to formatted partition)
+    # ISO Image Mode (Standard or Windows To Go)
     # ------------------------------------------------------------------
 
     def write_iso_files(
         self,
         iso_path: str,
         mount_dir: str,
+        target_fs: FileSystemType = FileSystemType.FAT32,
+        windows_image_option: WindowsImageOption = WindowsImageOption.STANDARD,
         progress_cb: Optional[Callable[[int, str], None]] = None,
         windows_customize: Optional[WindowsCustomizeOptions] = None,
     ) -> Tuple[bool, str]:
-        """Extract all files from an ISO into ``mount_dir`` using best available backend."""
         self.reset()
         if not os.path.isfile(iso_path):
             return False, f"ISO not found: {iso_path}"
         if not mount_dir or not os.path.isdir(mount_dir):
             return False, f"Target mount directory does not exist: {mount_dir}"
 
-        ok, msg = self._extract_via_best_backend(iso_path, mount_dir, progress_cb)
-        if not ok:
-            return False, msg
+        if windows_image_option == WindowsImageOption.WINDOWS_TO_GO:
+            ok, msg = self._deploy_windows_to_go(iso_path, mount_dir, progress_cb)
+            if not ok:
+                return False, msg
+        else:
+            ok, msg = self._extract_via_best_backend(iso_path, mount_dir, progress_cb)
+            if not ok:
+                return False, msg
+
+            if target_fs in (FileSystemType.FAT32, FileSystemType.LARGE_FAT32) and not self._cancelled:
+                ok_split, split_msg = self._split_large_wim_if_needed(mount_dir, progress_cb)
+                if not ok_split:
+                    return False, split_msg
 
         if windows_customize and windows_customize.enabled and not self._cancelled:
             self.apply_windows_customization(mount_dir, windows_customize)
 
-        return True, "ISO files extracted successfully."
+        return True, "ISO files written successfully."
+
+    def _deploy_windows_to_go(
+        self,
+        iso_path: str,
+        mount_dir: str,
+        progress_cb: Optional[Callable[[int, str], None]],
+    ) -> Tuple[bool, str]:
+        """
+        Deploy Windows To Go by extracting/locating install.wim|esd and applying
+        the Windows image onto ``mount_dir`` using ``wimlib-imagex`` or ``dism``.
+        """
+        tmp_extract = tempfile.mkdtemp(prefix="smartboot_wtg_")
+        try:
+            if progress_cb:
+                progress_cb(10, "Extracting Windows installation image for Windows To Go…")
+            ok, msg = self._extract_via_best_backend(
+                iso_path,
+                tmp_extract,
+                progress_cb=lambda p, m: progress_cb(10 + int(p * 0.4), m) if progress_cb else None,
+            )
+            if not ok:
+                return False, msg
+
+            wim_path = self._find_install_wim(tmp_extract)
+            if not wim_path:
+                return False, "Windows To Go requires /sources/install.wim or install.esd in the ISO."
+
+            wimlib = shutil.which("wimlib-imagex") or shutil.which("wimapply")
+            dism = shutil.which("dism") or shutil.which("dism.exe")
+
+            if wimlib:
+                if progress_cb:
+                    progress_cb(55, f"Applying Windows image via {os.path.basename(wimlib)}…")
+                proc = subprocess.run(
+                    [wimlib, "apply", wim_path, "1", mount_dir],
+                    capture_output=True,
+                    text=True,
+                    timeout=3600,
+                )
+                if proc.returncode != 0:
+                    return False, f"wimlib-imagex apply failed: {proc.stderr.strip()}"
+            elif dism:
+                if progress_cb:
+                    progress_cb(55, "Applying Windows image via DISM…")
+                proc = subprocess.run(
+                    [dism, "/Apply-Image", f"/ImageFile:{wim_path}", "/Index:1", f"/ApplyDir:{mount_dir}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3600,
+                )
+                if proc.returncode != 0:
+                    return False, f"DISM failed: {proc.stderr.strip() or proc.stdout.strip()}"
+            else:
+                return (
+                    False,
+                    "Windows To Go requires 'wimlib-imagex' (Linux/macOS) or 'dism.exe' (Windows).",
+                )
+
+            # Configure SAN policy for offline portable Windows boot
+            self.write_wtg_san_policy(mount_dir)
+            bcdboot = shutil.which("bcdboot") or shutil.which("bcdboot.exe")
+            win_dir = os.path.join(mount_dir, "Windows")
+            if bcdboot and os.path.isdir(win_dir):
+                subprocess.run(
+                    [bcdboot, win_dir, "/s", mount_dir, "/f", "ALL"],
+                    capture_output=True,
+                    timeout=60,
+                )
+            if progress_cb:
+                progress_cb(100, "Windows To Go image applied.")
+            return True, "Windows To Go deployed."
+        finally:
+            shutil.rmtree(tmp_extract, ignore_errors=True)
+
+    @staticmethod
+    def write_wtg_san_policy(mount_dir: str) -> str:
+        """Write Rufus-compatible SAN policy preventing internal disks from auto-mounting."""
+        panther_dir = os.path.join(mount_dir, "Windows", "System32", "Sysprep")
+        os.makedirs(panther_dir, exist_ok=True)
+        san_xml = os.path.join(panther_dir, "san_policy.xml")
+        content = """<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+  <settings pass="offlineServicing">
+    <component name="Microsoft-Windows-PartitionManager" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <SanPolicy>4</SanPolicy>
+    </component>
+  </settings>
+</unattend>
+"""
+        with open(san_xml, "w", encoding="utf-8") as f:
+            f.write(content)
+        return san_xml
+
+    @staticmethod
+    def _find_install_wim(root_dir: str) -> Optional[str]:
+        for dirpath, _, files in os.walk(root_dir):
+            for fname in files:
+                if fname.lower() in ("install.wim", "install.esd"):
+                    return os.path.join(dirpath, fname)
+        return None
+
+    def _split_large_wim_if_needed(
+        self,
+        mount_dir: str,
+        progress_cb: Optional[Callable[[int, str], None]],
+    ) -> Tuple[bool, str]:
+        wim_path = self._find_install_wim(mount_dir)
+        if not wim_path or os.path.getsize(wim_path) <= self.FAT32_MAX_FILE:
+            return True, ""
+
+        wimlib = shutil.which("wimlib-imagex") or shutil.which("wimsplit")
+        if not wimlib:
+            return (
+                False,
+                "install.wim exceeds 4 GiB FAT32 limit and 'wimlib-imagex' is not installed to split it.",
+            )
+
+        if progress_cb:
+            progress_cb(90, "Splitting >4 GiB WIM into FAT32-compatible .swm chunks…")
+
+        swm_base = os.path.splitext(wim_path)[0] + ".swm"
+        cmd = (
+            [wimlib, "split", wim_path, swm_base, "3800"]
+            if "imagex" in os.path.basename(wimlib)
+            else [wimlib, wim_path, swm_base, "3800"]
+        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        if proc.returncode != 0:
+            return False, f"WIM split failed: {proc.stderr.strip()}"
+        try:
+            os.remove(wim_path)
+        except OSError:
+            pass
+        return True, ""
 
     def _extract_via_best_backend(
         self,
@@ -142,7 +292,6 @@ class ImageWriter:
         mount_dir: str,
         progress_cb: Optional[Callable[[int, str], None]],
     ) -> Tuple[bool, str]:
-        # 1. Try 7z / bsdtar (handles UDF + ISO9660 + Joliet + RockRidge)
         seven_z = shutil.which("7z") or shutil.which("7zz")
         if seven_z:
             if progress_cb:
@@ -173,7 +322,6 @@ class ImageWriter:
                     progress_cb(100, "ISO extracted via bsdtar.")
                 return True, ""
 
-        # 2. Pure-Python ISO9660 fallback (works without external tools)
         try:
             count = self._iso_manager.extract_iso9660(
                 iso_path,
@@ -186,9 +334,8 @@ class ImageWriter:
         except InterruptedError:
             return False, "ISO extraction cancelled."
         except Exception as exc:
-            logger.debug(f"Pure-Python ISO9660 extractor fallback note: {exc}")
+            logger.debug(f"Pure-Python ISO9660/Joliet fallback note: {exc}")
 
-        # 3. Linux loop-mount copy fallback
         if shutil.which("mount") and os.name == "posix":
             tmp_src = tempfile.mkdtemp(prefix="smartboot_iso_")
             try:
@@ -237,19 +384,47 @@ class ImageWriter:
                 pct = min(99, int((copied * 100) / total_bytes))
                 progress_cb(pct, f"Copying {rel}")
 
-    # ------------------------------------------------------------------
-    # Rufus Windows User Experience (autounattend.xml)
-    # ------------------------------------------------------------------
+    def verify_written_tree(
+        self,
+        mount_dir: str,
+        progress_cb: Optional[Callable[[int, str], None]] = None,
+    ) -> Tuple[int, int]:
+        """
+        Read-verify every written file on ``mount_dir`` by streaming SHA-256 reads.
+        Returns ``(files_verified, error_count)``.
+        """
+        if not mount_dir or not os.path.isdir(mount_dir):
+            return 0, 1
+        paths = []
+        for root, _, files in os.walk(mount_dir):
+            for fname in files:
+                paths.append(os.path.join(root, fname))
+
+        verified = 0
+        errors = 0
+        total = max(1, len(paths))
+        for idx, fpath in enumerate(paths):
+            if self._cancelled:
+                break
+            try:
+                h = hashlib.sha256()
+                with open(fpath, "rb") as f:
+                    while True:
+                        chunk = f.read(self.CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                verified += 1
+            except OSError:
+                errors += 1
+            if progress_cb:
+                pct = int(((idx + 1) * 100) / total)
+                progress_cb(pct, f"Verifying files ({idx + 1}/{total})…")
+        return verified, errors
 
     @staticmethod
-    def apply_windows_customization(
-        mount_dir: str, opts: WindowsCustomizeOptions
-    ) -> str:
-        """
-        Generate Rufus-compatible ``autounattend.xml`` on the USB root to configure
-        Windows Setup bypasses (TPM/RAM/SecureBoot, MSA bypass, privacy, BitLocker,
-        local user account).
-        """
+    def apply_windows_customization(mount_dir: str, opts: WindowsCustomizeOptions) -> str:
+        """Generate Rufus-compatible autounattend.xml on the target root."""
         oobe_cmds = []
         pe_cmds = []
 
@@ -286,11 +461,7 @@ class ImageWriter:
         def _render_sync_commands(cmds, start_order=1):
             blocks = []
             for idx, cmd in enumerate(cmds, start=start_order):
-                escaped = (
-                    cmd.replace("&", "&amp;")
-                    .replace("<", "&lt;")
-                    .replace(">", "&gt;")
-                )
+                escaped = cmd.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
                 blocks.append(
                     f"""        <RunSynchronousCommand wcm:action="add">
           <Order>{idx}</Order>

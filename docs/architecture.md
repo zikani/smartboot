@@ -1,6 +1,6 @@
 # SmartBoot Architecture
 
-SmartBoot follows a clean layered architecture separating the **PyQt5 Rufus-style GUI**, **QThread asynchronous workers**, and **cross-platform core storage/imaging backends**.
+SmartBoot follows a clean layered architecture separating the **PyQt6 Rufus-style GUI**, **QThread asynchronous workers**, and **cross-platform core storage/imaging backends**.
 
 ---
 

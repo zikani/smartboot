@@ -25,7 +25,6 @@ class LinuxBootSector(BaseBootSector):
         dev_path = device.device_path
         part1 = f"{dev_path}p1" if dev_path[-1].isdigit() else f"{dev_path}1"
 
-        # 1. Syslinux / extlinux if requested or isolinux/syslinux config exists
         if options.boot_selection == BootSelection.SYSLINUX or (
             mount_dir
             and (
@@ -33,6 +32,7 @@ class LinuxBootSector(BaseBootSector):
                 or os.path.isdir(os.path.join(mount_dir, "syslinux"))
             )
         ):
+            self.ensure_syslinux_config(mount_dir)
             syslinux = shutil.which("syslinux")
             if syslinux and os.path.exists(part1):
                 r = subprocess.run(
@@ -45,12 +45,11 @@ class LinuxBootSector(BaseBootSector):
                     self._write_syslinux_mbr(dev_path)
                     return True, "Syslinux BIOS boot sector installed."
 
-        # 2. GRUB2 if requested or grub-install exists
         if options.boot_selection == BootSelection.GRUB2 or shutil.which("grub-install"):
             grub_inst = shutil.which("grub-install")
             if grub_inst and mount_dir and os.path.isdir(mount_dir):
+                self.ensure_grub_config(mount_dir)
                 boot_dir = os.path.join(mount_dir, "boot")
-                os.makedirs(boot_dir, exist_ok=True)
                 r = subprocess.run(
                     [
                         grub_inst,
@@ -66,13 +65,11 @@ class LinuxBootSector(BaseBootSector):
                 if r.returncode == 0:
                     return True, "GRUB2 BIOS bootloader installed."
 
-        # 3. Direct MBR bootstrap code write preserving partition table
-        try:
-            bios_id = int(options.format_options.rufus_mbr_bios_id, 16)
-        except ValueError:
-            bios_id = 0x80
-
-        if os.path.exists(dev_path):
+        if options.format_options.use_rufus_mbr and os.path.exists(dev_path):
+            try:
+                bios_id = int(options.format_options.rufus_mbr_bios_id, 16)
+            except ValueError:
+                bios_id = 0x80
             try:
                 mbr_code = self.build_mbr_boot_code(bios_id)
                 with open(dev_path, "r+b") as f:
@@ -84,7 +81,7 @@ class LinuxBootSector(BaseBootSector):
                         f.write(sector0)
                         f.flush()
                         os.fsync(f.fileno())
-                        return True, "MBR bootstrap code written."
+                        return True, f"Rufus-compatible MBR written (BIOS ID 0x{bios_id:02x})."
             except OSError as exc:
                 return False, f"Failed writing MBR boot sector: {exc}"
 
@@ -120,10 +117,10 @@ class LinuxBootSector(BaseBootSector):
 
         grub_inst = shutil.which("grub-install")
         if grub_inst and mount_dir and os.path.isdir(mount_dir):
+            self.ensure_grub_config(mount_dir)
             efi_dir = os.path.join(mount_dir, "EFI")
             boot_dir = os.path.join(mount_dir, "boot")
             os.makedirs(efi_dir, exist_ok=True)
-            os.makedirs(boot_dir, exist_ok=True)
             r = subprocess.run(
                 [
                     grub_inst,

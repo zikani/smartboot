@@ -1,6 +1,6 @@
 # SmartBoot
 
-**A cross-platform, Rufus-inspired bootable USB media creator built with Python and PyQt5.**
+**A cross-platform, Rufus-inspired bootable USB media creator built with Python and PyQt6.**
 
 SmartBoot mirrors the clean, proven layout and workflow of **Rufus** while supporting **Linux**, **Windows**, and **macOS** from a unified codebase. It performs real binary ISO9660 / El Torito / Hybrid / UDF inspection, streaming multi-hash checksum verification, MBR & GPT partitioning, ISO & DD imaging, Windows User Experience customization, Linux live persistence, and non-destructive bad-block scanning.
 
@@ -33,10 +33,10 @@ SmartBoot mirrors the clean, proven layout and workflow of **Rufus** while suppo
 
 ```text
 smartboot/
-├── main.py                       # CLI / PyQt5 entry point
+├── main.py                       # CLI / PyQt6 entry point
 ├── package.json                  # noVNC dev/start/build scripts for web preview
 ├── server.mjs                    # Xvfb + Openbox + x11vnc + noVNC supervisor
-├── requirements.txt              # Python dependencies (PyQt5>=5.15.0)
+├── requirements.txt              # Python dependencies (PyQt6>=6.4.0)
 ├── core/
 │   ├── models.py                 # Typed dataclasses & Rufus workflow enums
 │   ├── usb_manager.py            # Real OS-level USB block device enumeration
@@ -50,7 +50,7 @@ smartboot/
 │       ├── macos.py              # bless & MBR/EFI backend
 │       └── manager.py            # Cross-platform BootSectorManager dispatcher
 ├── gui/
-│   ├── main_window.py            # Rufus-structured PyQt5 main window
+│   ├── main_window.py            # Rufus-structured PyQt6 main window
 │   ├── dialogs.py                # Checksums, WriteMode, WindowsExperience, Log, About
 │   └── worker.py                 # Non-blocking QThread workers
 ├── resources/

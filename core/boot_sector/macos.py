@@ -23,7 +23,11 @@ class MacOSBootSector(BaseBootSector):
     ) -> Tuple[bool, str]:
         if os.path.exists(device.device_path):
             try:
-                mbr_code = self.build_mbr_boot_code(0x80)
+                bios_id = int(options.format_options.rufus_mbr_bios_id, 16)
+            except ValueError:
+                bios_id = 0x80
+            try:
+                mbr_code = self.build_mbr_boot_code(bios_id)
                 with open(device.device_path, "r+b") as f:
                     sector0 = bytearray(f.read(512))
                     if len(sector0) == 512:

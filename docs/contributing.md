@@ -12,7 +12,7 @@ pip install -r requirements.txt
 
 ## Coding Standards
 
-- Keep core logic in `core/` strictly decoupled from PyQt5 widgets in `gui/`.
+- Keep core logic in `core/` strictly decoupled from PyQt6 widgets in `gui/`.
 - Never invoke `subprocess.run(..., shell=True)` — always pass explicit argument lists and validate device paths.
 - Never return simulated or hardcoded dummy devices from `USBManager`.
 - Use typed dataclasses from `core/models.py`.

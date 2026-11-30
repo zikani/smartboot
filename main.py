@@ -1,5 +1,5 @@
 """
-SmartBoot — Entry Point.
+SmartBoot — PyQt6 Entry Point.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from core.version import __app_name__, __version__
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="smartboot",
-        description="SmartBoot — Rufus-inspired bootable USB media creator",
+        description="SmartBoot — Rufus-inspired bootable USB media creator (PyQt6)",
     )
     parser.add_argument("--version", action="store_true", help="Print version and exit")
     args, qt_args = parser.parse_known_args(argv)
@@ -27,15 +27,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{__app_name__} {__version__}")
         return 0
 
-    from PyQt5.QtCore import Qt
-    from PyQt5.QtWidgets import QApplication
+    from PyQt6.QtWidgets import QApplication
     from gui.main_window import MainWindow
-
-    try:
-        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
-    except AttributeError:
-        pass
 
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName(__app_name__)
@@ -44,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
 
     window = MainWindow()
     window.show()
-    return app.exec_()
+    return app.exec()
 
 
 if __name__ == "__main__":

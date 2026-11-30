@@ -1,5 +1,5 @@
 """
-Rufus-inspired modal and utility dialogs for SmartBoot:
+Rufus-inspired modal and utility dialogs for SmartBoot (PyQt6):
   - ChecksumDialog (MD5, SHA1, SHA256, SHA512 + expected hash verification)
   - WriteModeDialog (ISOHybrid ISO Image mode vs DD Image mode prompt)
   - WindowsExperienceDialog (Windows 11/10 setup customizations)
@@ -12,9 +12,9 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QFont
-from PyQt5.QtWidgets import (
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QFont
+from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QDialog,
@@ -33,9 +33,9 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
-from core.version import __version__
 from core.iso_manager import ISOManager
 from core.models import ChecksumResult, WindowsCustomizeOptions, WriteMode
+from core.version import __version__
 from gui.worker import ChecksumWorker
 from resources.icons import get_icon
 from utils.logger import add_log_listener, remove_log_listener
@@ -71,7 +71,7 @@ class ChecksumDialog(QDialog):
         form.setSpacing(6)
         self._fields = {}
         mono = QFont("Monospace", 9)
-        mono.setStyleHint(QFont.TypeWriter)
+        mono.setStyleHint(QFont.StyleHint.TypeWriter)
 
         for algo in ("MD5", "SHA1", "SHA256", "SHA512"):
             row = QHBoxLayout()
@@ -88,7 +88,6 @@ class ChecksumDialog(QDialog):
 
         layout.addLayout(form)
 
-        # Expected checksum verification
         verify_box = QGroupBox("Verify against expected checksum")
         v_layout = QVBoxLayout(verify_box)
         self._expected_edit = QLineEdit()
@@ -100,7 +99,7 @@ class ChecksumDialog(QDialog):
         v_layout.addWidget(self._match_lbl)
         layout.addWidget(verify_box)
 
-        btns = QDialogButtonBox(QDialogButtonBox.Close)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
 
@@ -144,9 +143,13 @@ class ChecksumDialog(QDialog):
             return
         for algo, digest in computed.items():
             if digest == expected:
-                self._match_lbl.setText(f"<span style='color:#2e7d32;font-weight:bold;'>✓ Matches {algo}</span>")
+                self._match_lbl.setText(
+                    f"<span style='color:#2e7d32;font-weight:bold;'>✓ Matches {algo}</span>"
+                )
                 return
-        self._match_lbl.setText("<span style='color:#c62828;font-weight:bold;'>✗ Does not match any computed hash</span>")
+        self._match_lbl.setText(
+            "<span style='color:#c62828;font-weight:bold;'>✗ Does not match any computed hash</span>"
+        )
 
     @staticmethod
     def _copy(text: str) -> None:
@@ -191,7 +194,9 @@ class WriteModeDialog(QDialog):
         hint.setStyleSheet("color: gray; font-size: 9pt;")
         layout.addWidget(hint)
 
-        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
@@ -240,7 +245,9 @@ class WindowsExperienceDialog(QDialog):
         layout.addWidget(self._disable_telemetry)
         layout.addWidget(self._disable_bitlocker)
 
-        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
@@ -280,7 +287,7 @@ class LogDialog(QDialog):
         self._edit = QTextEdit()
         self._edit.setReadOnly(True)
         mono = QFont("Monospace", 9)
-        mono.setStyleHint(QFont.TypeWriter)
+        mono.setStyleHint(QFont.StyleHint.TypeWriter)
         self._edit.setFont(mono)
         layout.addWidget(self._edit)
 
@@ -344,26 +351,26 @@ class AboutDialog(QDialog):
         layout = QVBoxLayout(self)
 
         icon_lbl = QLabel()
-        icon_lbl.setAlignment(Qt.AlignCenter)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         icon_lbl.setPixmap(get_icon("app_logo", 48).pixmap(48, 48))
 
         title = QLabel(f"SmartBoot {__version__}")
-        title.setAlignment(Qt.AlignCenter)
-        title.setFont(QFont("Sans", 15, QFont.Bold))
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setFont(QFont("Sans", 15, QFont.Weight.Bold))
 
         desc = QLabel(
-            "Cross-platform bootable USB media creator inspired by Rufus.\n\n"
-            "• Real ISO9660 / El Torito / Hybrid / UDF inspection\n"
+            "Cross-platform bootable USB media creator inspired by Rufus (PyQt6).\n\n"
+            "• Real ISO9660 / Joliet / El Torito / Hybrid / UDF inspection\n"
             "• BIOS, UEFI, Dual, FreeDOS, Syslinux & GRUB2 boot modes\n"
-            "• ISO Image & DD Image write modes\n"
+            "• ISO Image, DD Image & Windows To Go deployment\n"
             "• Windows User Experience & Linux persistence support\n"
             "• Multi-hash checksum verification & bad-block scanning\n\n"
             "MIT License"
         )
-        desc.setAlignment(Qt.AlignCenter)
+        desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         desc.setWordWrap(True)
 
-        btns = QDialogButtonBox(QDialogButtonBox.Ok)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
         btns.accepted.connect(self.accept)
 
         layout.addWidget(icon_lbl)

@@ -3,7 +3,7 @@
 ## Requirements
 
 - **Python**: 3.10 or newer (tested on Python 3.11)
-- **GUI Framework**: `PyQt5 >= 5.15.0` (with QtSvg support)
+- **GUI Framework**: `PyQt6 >= 6.4.0` (with QtSvg support)
 
 ### Optional System Tools (for full hardware flashing on Linux)
 - `util-linux` (`lsblk`, `wipefs`, `umount`, `mount`)
@@ -20,7 +20,7 @@
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y python3-pip python3-pyqt5 python3-pyqt5.qtsvg parted dosfstools ntfs-3g exfatprogs p7zip-full
+sudo apt-get install -y python3-pip python3-pyqt6 python3-pyqt6.qtsvg parted dosfstools ntfs-3g exfatprogs p7zip-full
 pip install -r requirements.txt
 sudo python3 main.py
 ```

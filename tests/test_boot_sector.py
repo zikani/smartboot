@@ -1,4 +1,4 @@
-"""Tests for BootSectorManager, MBR generation, and PE-COFF UEFI validation."""
+"""Tests for BootSectorManager, LBA MBR generation, bootloader configs, and PE-COFF UEFI validation."""
 
 import os
 import struct
@@ -37,6 +37,17 @@ class TestBootSector(unittest.TestCase):
         self.assertTrue(BaseBootSector.is_valid_pe_efi(efi_path))
         found = BaseBootSector.find_uefi_bootloader(self.tmp.name)
         self.assertEqual(found, efi_path)
+
+    def test_freedos_syslinux_grub_config_generators(self) -> None:
+        BaseBootSector.ensure_freedos_config(self.tmp.name)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, "FDCONFIG.SYS")))
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, "AUTOEXEC.BAT")))
+
+        BaseBootSector.ensure_syslinux_config(self.tmp.name)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, "syslinux.cfg")))
+
+        BaseBootSector.ensure_grub_config(self.tmp.name)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, "boot", "grub", "grub.cfg")))
 
     def test_non_bootable_skips_bootloader(self) -> None:
         mgr = BootSectorManager(system_override="Linux")

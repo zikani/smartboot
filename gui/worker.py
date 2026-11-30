@@ -1,6 +1,6 @@
 """
-Background QThread workers for non-blocking USB enumeration, ISO inspection,
-streaming checksum computation, and bootable USB creation.
+Background PyQt6 QThread workers for non-blocking USB enumeration, ISO inspection,
+streaming checksum computation, and full bootable USB creation pipeline.
 """
 
 from __future__ import annotations
@@ -8,9 +8,9 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from typing import Callable, Optional
+from typing import Callable
 
-from PyQt5.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import QThread, pyqtSignal
 
 from core.boot_sector.manager import BootSectorManager
 from core.disk_formatter import DiskFormatter
@@ -84,7 +84,7 @@ class ChecksumWorker(QThread):
 
 
 class CreationWorker(QThread):
-    """Executes the full Rufus-equivalent USB creation pipeline."""
+    """Executes the complete Rufus-equivalent USB creation pipeline."""
 
     progress = pyqtSignal(int, str)
     stage_changed = pyqtSignal(str)
@@ -149,7 +149,6 @@ class CreationWorker(QThread):
                 self.finished.emit(False, "Cancelled.")
                 return
 
-            # DD mode: optionally run bad-block check then write raw image directly
             if (
                 self._options.boot_selection == BootSelection.ISO_OR_IMAGE
                 and self._options.write_mode == WriteMode.DD
@@ -181,13 +180,13 @@ class CreationWorker(QThread):
                 self.finished.emit(True, "DD image written successfully.")
                 return
 
-            # ISO / FreeDOS / Non-bootable / Syslinux / GRUB2 mode
             self.stage_changed.emit("Format")
             self.progress.emit(5, "Partitioning and formatting device…")
             ok, mount_dir, err = self._formatter.format_disk(
                 self._device,
                 self._options.format_options,
                 persistent_size_mb=self._options.persistent_size_mb,
+                persistence_label=self._options.persistence_label,
                 progress_cb=self._scale_cb(5, 35),
                 cancel_flag=lambda: self._cancelled,
             )
@@ -202,10 +201,12 @@ class CreationWorker(QThread):
 
             if self._options.boot_selection == BootSelection.ISO_OR_IMAGE:
                 self.stage_changed.emit("Write Image")
-                self.progress.emit(35, "Extracting image files to USB drive…")
+                self.progress.emit(35, "Writing image files to USB drive…")
                 ok, msg = self._writer.write_iso_files(
                     self._options.iso_path,
                     mount_dir,
+                    target_fs=self._options.format_options.filesystem,
+                    windows_image_option=self._options.windows_image_option,
                     progress_cb=self._scale_cb(35, 80),
                     windows_customize=self._options.windows_customize,
                 )
@@ -232,7 +233,9 @@ class CreationWorker(QThread):
             if self._options.verify_after_write and mount_dir and os.path.isdir(mount_dir):
                 self.stage_changed.emit("Verify")
                 self.progress.emit(92, "Verifying written files…")
-                bad = self._spot_verify(mount_dir)
+                _, bad = self._writer.verify_written_tree(
+                    mount_dir, progress_cb=self._scale_cb(92, 99)
+                )
                 if bad > 0:
                     self.finished.emit(False, f"Verification found {bad} unreadable file(s).")
                     return
@@ -251,16 +254,3 @@ class CreationWorker(QThread):
                     shutil.rmtree(mount_dir, ignore_errors=True)
                 except Exception:
                     pass
-
-    @staticmethod
-    def _spot_verify(root_dir: str) -> int:
-        errors = 0
-        for root, _, files in os.walk(root_dir):
-            for fname in files:
-                fpath = os.path.join(root, fname)
-                try:
-                    with open(fpath, "rb") as f:
-                        f.read(4096)
-                except OSError:
-                    errors += 1
-        return errors

@@ -1,12 +1,12 @@
 """
-Vector SVG icon renderer for SmartBoot (Rufus-style UI).
+Vector SVG icon renderer for SmartBoot (PyQt6).
 """
 
 from __future__ import annotations
 
-from PyQt5.QtCore import QByteArray, Qt
-from PyQt5.QtGui import QIcon, QPainter, QPixmap
-from PyQt5.QtSvg import QSvgRenderer
+from PyQt6.QtCore import QByteArray, Qt
+from PyQt6.QtGui import QIcon, QPainter, QPixmap
+from PyQt6.QtSvg import QSvgRenderer
 
 _SVG_ICONS = {
     "app_logo": """
@@ -103,7 +103,7 @@ def get_icon(name: str, size: int = 20) -> QIcon:
     svg = _SVG_ICONS.get(name, _DEFAULT_SVG).strip().encode("utf-8")
     renderer = QSvgRenderer(QByteArray(svg))
     pixmap = QPixmap(size, size)
-    pixmap.fill(Qt.transparent)
+    pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     renderer.render(painter)
     painter.end()

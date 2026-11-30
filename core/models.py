@@ -81,7 +81,7 @@ class USBDevice:
 
 @dataclass
 class ISOInfo:
-    """Metadata extracted by parsing real ISO9660 / El Torito / Hybrid / UDF headers."""
+    """Metadata extracted by parsing real ISO9660 / Joliet / El Torito / Hybrid / UDF headers."""
 
     path: str
     filename: str
@@ -92,12 +92,14 @@ class ISOInfo:
     publisher: str = ""
     application_id: str = ""
     is_iso9660: bool = False
+    is_joliet: bool = False
     is_udf: bool = False
     is_hybrid: bool = False
     has_bios_boot: bool = False
     has_efi_boot: bool = False
     has_install_wim_over_4gb: bool = False
     persistence_capable: bool = False
+    persistence_label: str = "writable"  # writable (Ubuntu 20+) | casper-rw | persistence (Debian)
     windows_version_hint: str = ""
     recommended_scheme: PartitionScheme = PartitionScheme.MBR
     recommended_target: TargetSystem = TargetSystem.BIOS
@@ -133,7 +135,9 @@ class FormatOptions:
     bad_block_check: bool = False
     bad_block_passes: int = 1
     fix_old_bios: bool = False
+    use_rufus_mbr: bool = True
     rufus_mbr_bios_id: str = "0x80"
+    uefi_ntfs_helper: bool = False
 
 
 @dataclass
@@ -148,6 +152,7 @@ class WriteJobOptions:
         default_factory=WindowsCustomizeOptions
     )
     persistent_size_mb: int = 0
+    persistence_label: str = "writable"
     verify_after_write: bool = False
     format_options: FormatOptions = field(default_factory=FormatOptions)
 

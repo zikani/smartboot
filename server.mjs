@@ -125,7 +125,7 @@ launch(
   "x11vnc"
 );
 
-// 4. Start SmartBoot PyQt5 application (auto-relaunch if closed)
+// 4. Start SmartBoot PyQt6 application (auto-relaunch if closed)
 function startSmartBoot() {
   if (shuttingDown) return;
   const appProc = launch("python3", ["main.py"], "smartboot");

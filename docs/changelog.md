@@ -3,7 +3,7 @@
 ## [2.0.0] — Complete Rufus-Aligned Rebuild
 
 ### Added
-- **Rufus-structured PyQt5 UI** (`gui/main_window.py`, `gui/dialogs.py`):
+- **Rufus-structured PyQt6 UI** (`gui/main_window.py`, `gui/dialogs.py`):
   - *Drive Properties* group with Device, Boot selection, dynamic *Image option* (Windows), dynamic *Persistent partition size* slider (Linux Live), Partition scheme, Target system, and collapsible *Advanced drive properties* (*List USB Hard Drives*, *Add fixes for old BIOSes*, *Use Rufus MBR with BIOS ID*).
   - *Format Options* group with Volume label, File system, Cluster size, and collapsible *Advanced format options* (*Quick format*, *Extended label and icon files*, *Verify written files*, *Check device for bad blocks* with 1–4 pass selector).
   - *Status* progress bar and Rufus-style bottom bar (*Log*, *About*, *START*, *CLOSE*/*CANCEL*).
