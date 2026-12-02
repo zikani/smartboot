@@ -1,0 +1,154 @@
+"""Cross-platform listing of removable USB disks."""
+
+from __future__ import annotations
+
+import json
+import plistlib
+import subprocess
+import sys
+from dataclasses import dataclass
+
+
+class UsbQueryError(RuntimeError):
+    """The platform could not be asked which USB disks are attached."""
+
+
+@dataclass(frozen=True)
+class UsbDevice:
+    """A removable disk the user can select as a target."""
+
+    device_id: str
+    description: str
+    size: int
+
+    def label(self) -> str:
+        return f"{self.description} — {format_size(self.size)} — {self.device_id}"
+
+
+def format_size(size: int) -> str:
+    if size <= 0:
+        return "unknown size"
+    gib = size / (1024 ** 3)
+    if gib >= 1:
+        return f"{gib:.1f} GB"
+    return f"{size / (1024 ** 2):.0f} MB"
+
+
+def list_usb_devices() -> list[UsbDevice]:
+    """Return USB disks. System disks are not included."""
+    if sys.platform == "win32":
+        return _windows_devices()
+    if sys.platform == "darwin":
+        return _darwin_devices()
+    if sys.platform.startswith("linux"):
+        return _linux_devices()
+    raise UsbQueryError(f"Unsupported platform: {sys.platform}")
+
+
+def _run(args: list[str], *, binary: bool = False) -> str | bytes:
+    kwargs: dict = {
+        "timeout": 20,
+        "stderr": subprocess.STDOUT,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    if not binary:
+        kwargs["text"] = True
+        kwargs["encoding"] = "utf-8"
+        kwargs["errors"] = "replace"
+    try:
+        return subprocess.check_output(args, **kwargs)
+    except FileNotFoundError as exc:
+        raise UsbQueryError(f"Command not found: {args[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise UsbQueryError(f"Timed out while running {args[0]}") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = exc.output
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", "replace")
+        detail = (detail or "").strip()
+        message = f"{args[0]} failed"
+        if detail:
+            message = f"{message}: {detail.splitlines()[-1]}"
+        raise UsbQueryError(message) from exc
+
+
+def _windows_devices() -> list[UsbDevice]:
+    script = (
+        "Get-CimInstance Win32_DiskDrive | "
+        "Where-Object { $_.InterfaceType -eq 'USB' -or $_.PNPDeviceID -like 'USB*' } | "
+        "Select-Object DeviceID, Model, Size | ConvertTo-Json -Compress"
+    )
+    raw = str(_run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script])).strip()
+    if not raw:
+        return []
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise UsbQueryError("Windows returned an unreadable disk list") from exc
+    rows = payload if isinstance(payload, list) else [payload]
+    devices: list[UsbDevice] = []
+    for row in rows:
+        device_id = str(row.get("DeviceID") or "").strip()
+        if not device_id or device_id.upper().endswith("PHYSICALDRIVE0"):
+            continue
+        model = str(row.get("Model") or "USB drive").strip()
+        devices.append(UsbDevice(device_id, model, _as_int(row.get("Size"))))
+    return devices
+
+
+def _linux_devices() -> list[UsbDevice]:
+    raw = str(
+        _run(
+            [
+                "lsblk",
+                "-J",
+                "-b",
+                "-o",
+                "NAME,PATH,SIZE,TYPE,TRAN,RM,MODEL",
+            ]
+        )
+    )
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise UsbQueryError("lsblk returned an unreadable disk list") from exc
+    devices: list[UsbDevice] = []
+    for row in payload.get("blockdevices") or []:
+        if row.get("type") != "disk":
+            continue
+        removable = bool(row.get("rm"))
+        usb = str(row.get("tran") or "") == "usb"
+        if not (removable or usb):
+            continue
+        device_id = str(row.get("path") or "")
+        if not device_id or device_id == "/dev/sda":
+            continue
+        model = str(row.get("model") or row.get("name") or "USB drive").strip()
+        devices.append(UsbDevice(device_id, model, _as_int(row.get("size"))))
+    return devices
+
+
+def _darwin_devices() -> list[UsbDevice]:
+    raw = _run(["diskutil", "list", "-plist", "external"], binary=True)
+    if not isinstance(raw, bytes):
+        raw = raw.encode("utf-8")
+    try:
+        payload = plistlib.loads(raw)
+    except Exception as exc:
+        raise UsbQueryError("diskutil returned an unreadable disk list") from exc
+    devices: list[UsbDevice] = []
+    for row in payload.get("AllDisksAndPartitions") or []:
+        identifier = str(row.get("DeviceIdentifier") or "")
+        if not identifier or identifier == "disk0":
+            continue
+        name = str(row.get("VolumeName") or identifier)
+        devices.append(UsbDevice(f"/dev/{identifier}", name, _as_int(row.get("Size"))))
+    return devices
+
+
+def _as_int(value: object) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
