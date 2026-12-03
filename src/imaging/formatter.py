@@ -144,9 +144,31 @@ class DiskFormatter:
                 log,
             )
         elif self.platform == "win32":
-            mnt = self._format_windows(device, scheme, filesystem, label, cluster_size, quick_format, log)
+            mnt = self._format_windows(
+                device,
+                scheme,
+                filesystem,
+                label,
+                cluster_size,
+                quick_format,
+                persistent_size_mb,
+                persistence_label,
+                fix_old_bios,
+                uefi_ntfs_helper,
+                log,
+            )
         elif self.platform == "darwin":
-            mnt = self._format_darwin(device, scheme, filesystem, label, log)
+            mnt = self._format_darwin(
+                device,
+                scheme,
+                filesystem,
+                label,
+                persistent_size_mb,
+                persistence_label,
+                fix_old_bios,
+                uefi_ntfs_helper,
+                log,
+            )
         else:
             raise RuntimeError(f"Unsupported platform for formatting: {self.platform}")
 
@@ -254,9 +276,9 @@ class DiskFormatter:
                         subprocess.run(["umount", str(tmp_p)], capture_output=True, timeout=15)
                 finally:
                     shutil.rmtree(tmp_p, ignore_errors=True)
-        elif uefi_ntfs_helper and not has_persistence and os.path.exists(part2):
+        elif tail_mb > 0 and not has_persistence and os.path.exists(part2):
             uefi_img = load_bytes_resource("uefi", "uefi-ntfs.img")
-            if uefi_img and len(uefi_img) >= 512:
+            if uefi_ntfs_helper and uefi_img and len(uefi_img) >= 512:
                 try:
                     with open(part2, "wb") as p2_out:
                         p2_out.write(uefi_img)
@@ -286,32 +308,31 @@ class DiskFormatter:
         label: str,
         cluster_size: Optional[int],
         quick_format: bool,
-        log: Optional[Callable[[str], None]],
+        persistent_size_mb: int = 0,
+        persistence_label: str = "writable",
+        fix_old_bios: bool = False,
+        uefi_ntfs_helper: bool = False,
+        log: Optional[Callable[[str], None]] = None,
     ) -> Path:
         m = re.search(r"PHYSICALDRIVE(\d+)", device.device_id, re.IGNORECASE)
         if not m:
             raise ValueError(f"Cannot extract disk number from {device.device_id}")
         disk_num = int(m.group(1))
-        fs_arg = {"FAT32": "fat32", "Large FAT32": "fat32", "NTFS": "ntfs", "exFAT": "exfat", "UDF": "udf"}.get(filesystem, "fat32")
-        quick_kw = " quick" if quick_format else ""
-        unit_kw = f" unit={cluster_size}" if cluster_size else ""
-        convert_cmd = "convert gpt" if scheme == "gpt" else "convert mbr"
-        active_cmd = "active\n" if scheme != "gpt" else ""
-
-        script = (
-            f"select disk {disk_num}\n"
-            "attributes disk clear readonly\n"
-            "clean\n"
-            f"{convert_cmd}\n"
-            "create partition primary\n"
-            "select partition 1\n"
-            f"{active_cmd}"
-            f'format fs={fs_arg} label="{label}"{unit_kw}{quick_kw}\n'
-            "assign\n"
-            "exit\n"
+        script, need_helper = windows_diskpart_script(
+            disk_num=disk_num,
+            device_size=device.size,
+            scheme=scheme,
+            filesystem=filesystem,
+            label=label,
+            cluster_size=cluster_size,
+            quick_format=quick_format,
+            persistent_size_mb=persistent_size_mb,
+            persistence_label=persistence_label,
+            fix_old_bios=fix_old_bios,
+            uefi_ntfs_helper=uefi_ntfs_helper,
         )
         if log:
-            log(f"Running diskpart on Disk {disk_num} ({fs_arg.upper()})…")
+            log(f"Running diskpart on Disk {disk_num} ({filesystem})…")
         res = subprocess.run(
             ["diskpart"],
             input=script,
@@ -323,11 +344,18 @@ class DiskFormatter:
         if res.returncode != 0:
             raise RuntimeError(f"diskpart failed: {res.stderr.strip() or res.stdout.strip()}")
 
-        ps = f"(Get-Partition -DiskNumber {disk_num} | Where-Object {{ $_.DriveLetter }} | Select-Object -First 1).DriveLetter"
+        ps = f"(Get-Partition -DiskNumber {disk_num} -PartitionNumber 1 | Select-Object -First 1).DriveLetter"
         dl = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=15)
         letter = dl.stdout.strip()
         if not letter:
             raise RuntimeError("diskpart formatted the drive but no drive letter was assigned.")
+
+        if need_helper and uefi_ntfs_helper:
+            helper_ps = f"(Get-Partition -DiskNumber {disk_num} | Select-Object -Last 1).DriveLetter"
+            hdl = subprocess.run(["powershell", "-NoProfile", "-Command", helper_ps], capture_output=True, text=True, timeout=15)
+            h_letter = hdl.stdout.strip()
+            if h_letter and h_letter != letter:
+                _populate_uefi_helper_dir(Path(f"{h_letter}:\\"), log)
         return Path(f"{letter}:\\")
 
     def _format_darwin(
@@ -336,18 +364,146 @@ class DiskFormatter:
         scheme: str,
         filesystem: str,
         label: str,
-        log: Optional[Callable[[str], None]],
+        persistent_size_mb: int = 0,
+        persistence_label: str = "writable",
+        fix_old_bios: bool = False,
+        uefi_ntfs_helper: bool = False,
+        log: Optional[Callable[[str], None]] = None,
     ) -> Path:
-        fs_arg = {"FAT32": "MS-DOS FAT32", "Large FAT32": "MS-DOS FAT32", "exFAT": "ExFAT"}.get(filesystem, "MS-DOS FAT32")
-        scheme_arg = "GPTFormat" if scheme == "gpt" else "MBRFormat"
+        cmd, has_helper = darwin_diskutil_command(
+            device_id=device.device_id,
+            device_size=device.size,
+            scheme=scheme,
+            filesystem=filesystem,
+            label=label,
+            persistent_size_mb=persistent_size_mb,
+            persistence_label=persistence_label,
+            fix_old_bios=fix_old_bios,
+            uefi_ntfs_helper=uefi_ntfs_helper,
+        )
         if log:
             log(f"Formatting {device.device_id} via diskutil…")
-        res = subprocess.run(
-            ["diskutil", "eraseDisk", fs_arg, label, scheme_arg, device.device_id],
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if res.returncode != 0:
             raise RuntimeError(f"diskutil failed: {res.stderr.strip()}")
+        if has_helper and uefi_ntfs_helper and Path("/Volumes/UEFI_NTFS").is_dir():
+            _populate_uefi_helper_dir(Path("/Volumes/UEFI_NTFS"), log)
         return Path(f"/Volumes/{label}")
+
+
+def _populate_uefi_helper_dir(helper_root: Path, log: Optional[Callable[[str], None]] = None) -> None:
+    """Populate a mounted FAT16/FAT12 UEFI:NTFS helper volume from SmartBoot resources."""
+    efi_boot = helper_root / "EFI" / "BOOT"
+    efi_boot.mkdir(parents=True, exist_ok=True)
+    # Extract PE32+ EFI stubs and startup.nsh from res/uefi/build_uefi_ntfs / startup.nsh
+    try:
+        from res.uefi.build_uefi_ntfs import _build_pe_efi_binary  # type: ignore[import-not-found]
+
+        (efi_boot / "BOOTX64.EFI").write_bytes(_build_pe_efi_binary("x64"))
+        (efi_boot / "BOOTAA64.EFI").write_bytes(_build_pe_efi_binary("aa64"))
+    except Exception:
+        pass
+    nsh = load_bytes_resource("uefi", "startup.nsh", b"@echo -off\r\necho SmartBoot UEFI:NTFS ready.\r\n")
+    (helper_root / "startup.nsh").write_bytes(nsh)
+    if log:
+        log(f"Populated UEFI:NTFS helper files at {helper_root}.")
+
+
+def windows_diskpart_script(
+    disk_num: int,
+    device_size: int,
+    scheme: str,
+    filesystem: str,
+    label: str,
+    cluster_size: Optional[int] = None,
+    quick_format: bool = True,
+    persistent_size_mb: int = 0,
+    persistence_label: str = "writable",
+    fix_old_bios: bool = False,
+    uefi_ntfs_helper: bool = False,
+) -> tuple[str, bool]:
+    """Generate a Windows diskpart script supporting persistence and UEFI:NTFS / old-BIOS helper partitions."""
+    fs_arg = {"FAT32": "fat32", "Large FAT32": "fat32", "NTFS": "ntfs", "exFAT": "exfat", "UDF": "udf"}.get(filesystem, "fat32")
+    quick_kw = " quick" if quick_format else ""
+    unit_kw = f" unit={cluster_size}" if cluster_size else ""
+    convert_cmd = "convert gpt" if scheme == "gpt" else "convert mbr"
+    active_cmd = "active\n" if scheme != "gpt" else ""
+
+    tail_mb = 2 if (fix_old_bios and scheme != "gpt") or (uefi_ntfs_helper and filesystem.upper() == "NTFS") else 0
+    has_persistence = persistent_size_mb > 0 and device_size > (persistent_size_mb + 256 + tail_mb) * 1024 * 1024
+    total_mb = max(0, device_size // (1024 * 1024))
+    has_sized_p1 = total_mb > 256 and (has_persistence or tail_mb > 0)
+
+    lines = [
+        f"select disk {disk_num}",
+        "attributes disk clear readonly",
+        "clean",
+        convert_cmd,
+    ]
+    if has_sized_p1:
+        p1_mb = max(256, total_mb - (persistent_size_mb if has_persistence else 0) - tail_mb - 4)
+        lines.append(f"create partition primary size={p1_mb}")
+    else:
+        lines.append("create partition primary")
+
+    lines.extend(
+        [
+            "select partition 1",
+            *([active_cmd.strip()] if active_cmd else []),
+            f'format fs={fs_arg} label="{label}"{unit_kw}{quick_kw}',
+            "assign",
+        ]
+    )
+
+    if has_persistence:
+        p_lbl = sanitize_volume_label(persistence_label or "writable", "exFAT")
+        lines.extend(
+            [
+                f"create partition primary size={persistent_size_mb}",
+                f'format fs=exfat label="{p_lbl}"{quick_kw}',
+                "assign",
+            ]
+        )
+
+    if tail_mb > 0:
+        lines.extend(
+            [
+                f"create partition primary size={tail_mb}",
+                f'format fs=fat label="UEFI_NTFS"{quick_kw}',
+                "assign",
+            ]
+        )
+
+    lines.append("exit")
+    return "\n".join(lines) + "\n", tail_mb > 0
+
+
+def darwin_diskutil_command(
+    device_id: str,
+    device_size: int,
+    scheme: str,
+    filesystem: str,
+    label: str,
+    persistent_size_mb: int = 0,
+    persistence_label: str = "writable",
+    fix_old_bios: bool = False,
+    uefi_ntfs_helper: bool = False,
+) -> tuple[list[str], bool]:
+    """Build macOS diskutil argv supporting single and multi-partition layouts."""
+    fs_arg = {"FAT32": "MS-DOS FAT32", "Large FAT32": "MS-DOS FAT32", "exFAT": "ExFAT"}.get(filesystem, "MS-DOS FAT32")
+    scheme_arg = "GPTFormat" if scheme == "gpt" else "MBRFormat"
+    tail_mb = 2 if (fix_old_bios and scheme != "gpt") or (uefi_ntfs_helper and filesystem.upper() == "NTFS") else 0
+    has_persistence = persistent_size_mb > 0 and device_size > (persistent_size_mb + 256 + tail_mb) * 1024 * 1024
+    total_mb = max(0, device_size // (1024 * 1024))
+
+    if (has_persistence or tail_mb > 0) and total_mb > 256:
+        p1_mb = max(256, total_mb - (persistent_size_mb if has_persistence else 0) - tail_mb - 4)
+        cmd = ["diskutil", "partitionDisk", device_id, scheme_arg, fs_arg, label, f"{p1_mb}M"]
+        if has_persistence:
+            p_lbl = sanitize_volume_label(persistence_label or "writable", "exFAT")
+            cmd.extend(["ExFAT", p_lbl, f"{persistent_size_mb}M"])
+        if tail_mb > 0:
+            cmd.extend(["MS-DOS FAT16", "UEFI_NTFS", f"{tail_mb}M"])
+        return cmd, tail_mb > 0
+
+    return ["diskutil", "eraseDisk", fs_arg, label, scheme_arg, device_id], False

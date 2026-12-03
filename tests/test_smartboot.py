@@ -12,12 +12,20 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
 from bootloader.installer import BootloaderInstaller, build_mbr_boot_code, validate_pe_efi_binary
 from gui.settings import AppSettings, SettingsStore
 from imaging.compressed import is_compressed_image, open_image_stream
-from imaging.formatter import build_minimal_ico, linux_mkfs_command, sanitize_volume_label, write_extended_label_files
+from imaging.formatter import (
+    build_minimal_ico,
+    darwin_diskutil_command,
+    linux_mkfs_command,
+    sanitize_volume_label,
+    windows_diskpart_script,
+    write_extended_label_files,
+)
 from imaging.iso import ImageKind, compute_checksums, extract_iso_python, probe_image
 from imaging.writer import (
     ImageWriter,
@@ -161,31 +169,41 @@ class TestSmartBootFeatures(unittest.TestCase):
             self.assertGreater(total, 50)
 
     def test_bootloader_mbr_and_pe_efi(self) -> None:
-        mbr = build_mbr_boot_code(0x81)
+        mbr = build_mbr_boot_code(0x82)
         self.assertEqual(len(mbr), 440)
         self.assertIn(b"SMARTBOOT_MBR", mbr)
-        self.assertIn(bytes([0xB2, 0x81]), mbr)
+        self.assertIn(bytes([0xB2, 0x82]), mbr)
+        self.assertIn(b"\xB4\x42\xCD\x13", mbr)  # Full INT 13h LBA DAP loop in inline fallback
+
+        from res.uefi.build_uefi_ntfs import _build_pe_efi_binary
 
         with tempfile.TemporaryDirectory() as tmp:
             efi = Path(tmp) / "bootx64.efi"
-            buf = bytearray(256)
-            buf[0:2] = b"MZ"
-            struct.pack_into("<I", buf, 0x3C, 0x80)
-            buf[0x80:0x84] = b"PE\x00\x00"
-            struct.pack_into("<H", buf, 0x84, 0x8664)
-            efi.write_bytes(bytes(buf))
+            efi.write_bytes(_build_pe_efi_binary("x64"))
             self.assertTrue(validate_pe_efi_binary(efi))
+            aa64 = Path(tmp) / "bootaa64.efi"
+            aa64.write_bytes(_build_pe_efi_binary("aa64"))
+            self.assertTrue(validate_pe_efi_binary(aa64))
 
             inst = BootloaderInstaller(ROOT)
-            inst.install(
-                UsbDevice("/dev/sdb", "Test", 8 * 1024**3),
-                Path(tmp),
-                "freedos",
-                "mbr",
-                use_smartboot_mbr=False,
-            )
-            self.assertTrue((Path(tmp) / "AUTOEXEC.BAT").is_file())
-            self.assertTrue((Path(tmp) / "FDCONFIG.SYS").is_file())
+            for boot_sel, expected_files in (
+                ("freedos", ("KERNEL.SYS", "COMMAND.COM", "AUTOEXEC.BAT", "FDCONFIG.SYS")),
+                ("msdos", ("IO.SYS", "MSDOS.SYS", "COMMAND.COM", "CONFIG.SYS", "AUTOEXEC.BAT")),
+                ("syslinux", ("boot/syslinux/ldlinux.sys", "boot/syslinux/menu.c32", "boot/syslinux/syslinux.cfg")),
+                ("grub2", ("boot/grub/grub.cfg", "boot/grub/menu.lst")),
+            ):
+                sub = Path(tmp) / boot_sel
+                sub.mkdir()
+                inst.install(
+                    UsbDevice("/dev/nonexistent_smartboot", "Test", 8 * 1024**3),
+                    sub,
+                    boot_sel,
+                    "mbr",
+                    use_smartboot_mbr=False,
+                )
+                for rel in expected_files:
+                    self.assertTrue((sub / rel).is_file(), f"{boot_sel} missing {rel}")
+                    self.assertGreater((sub / rel).stat().st_size, 0)
 
     def test_system_disk_always_refused(self) -> None:
         writer = ImageWriter(BootloaderInstaller(ROOT))
@@ -235,7 +253,62 @@ class TestSmartBootFeatures(unittest.TestCase):
         self.assertEqual(w.chk_quick_format.text(), "Schnellformatierung")
         self.assertEqual(w.adv_drive_toggle.text(), "▾  Erweiterte Laufwerkseigenschaften ausblenden")
         self.assertEqual(w.adv_format_toggle.text(), "▾  Erweiterte Formatierungsoptionen ausblenden")
+        self.assertEqual(w.scheme_combo.itemText(w.scheme_combo.findData("auto")), "Automatisch")
+        self.assertEqual(w._log_dialog.windowTitle(), "Protokoll")
+
+        from gui.dialogs import SettingsDialog, WindowsExperienceDialog
+
+        sd = SettingsDialog(False, False, w, loc=w._loc)
+        self.assertEqual(sd.windowTitle(), "Einstellungen")
+        wue = WindowsExperienceDialog(w, loc=w._loc)
+        self.assertEqual(wue.windowTitle(), "Windows-Benutzererfahrung")
         w.close()
+
+    def test_cross_platform_formatter_and_bad_block_scan(self) -> None:
+        # Windows diskpart multi-partition + persistence + UEFI:NTFS script
+        script, need_helper = windows_diskpart_script(
+            disk_num=2,
+            device_size=16 * 1024**3,
+            scheme="gpt",
+            filesystem="NTFS",
+            label="WIN11",
+            persistent_size_mb=2048,
+            uefi_ntfs_helper=True,
+        )
+        self.assertTrue(need_helper)
+        self.assertIn("convert gpt", script)
+        self.assertIn('label="UEFI_NTFS"', script)
+        self.assertIn("size=2048", script)
+
+        # macOS diskutil multi-partition command
+        cmd, has_helper = darwin_diskutil_command(
+            device_id="/dev/disk2",
+            device_size=16 * 1024**3,
+            scheme="gpt",
+            filesystem="NTFS",
+            label="WIN11",
+            persistent_size_mb=1024,
+            uefi_ntfs_helper=True,
+        )
+        self.assertTrue(has_helper)
+        self.assertEqual(cmd[:3], ["diskutil", "partitionDisk", "/dev/disk2"])
+        self.assertIn("UEFI_NTFS", cmd)
+
+        # Write-read-verify pattern scan on backing file (passes 0x00, 0xFF, 0x55, 0xAA)
+        with tempfile.TemporaryDirectory() as tmp:
+            backing = Path(tmp) / "usb_backing.img"
+            backing.write_bytes(b"\x11" * (64 * 1024))
+            writer = ImageWriter(BootloaderInstaller(ROOT))
+            logs: list[str] = []
+            writer._run_bad_block_scan(
+                UsbDevice(str(backing), "Loop", 64 * 1024),
+                passes=2,
+                progress=lambda _: None,
+                log=logs.append,
+                cancel=threading.Event(),
+            )
+            self.assertTrue(any("write-read-verify" in line for line in logs))
+            self.assertEqual(backing.read_bytes(), b"\xFF" * (64 * 1024))
 
     def test_res_assets_bundle_and_localization(self) -> None:
         from imaging.device import detect_device_locks

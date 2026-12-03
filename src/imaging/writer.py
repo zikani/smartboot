@@ -362,27 +362,70 @@ class ImageWriter:
         log: Callable[[str], None],
         cancel: threading.Event,
     ) -> None:
+        patterns = (0x00, 0xFF, 0x55, 0xAA)
         passes = max(1, min(4, int(passes)))
         target = device.device_id
         if not os.path.exists(target):
             raise ValueError(f"Cannot scan device: {target} not accessible")
-        log(f"Running {passes}-pass bad-block read verification on {target}…")
+
         chunk_size = 512 * 1024
-        with open(target, "rb") as handle:
+        bad_blocks = 0
+
+        # Prefer read-write pattern test (write pattern -> fsync -> read back -> verify)
+        try:
+            fd = os.open(target, os.O_RDWR)
+            writable = True
+        except OSError:
+            fd = os.open(target, os.O_RDONLY)
+            writable = False
+
+        mode_label = "write-read-verify" if writable else "read-only verify"
+        log(f"Running {passes}-pass bad-block {mode_label} scan on {target}…")
+
+        try:
+            total_size = device.size or os.lseek(fd, 0, os.SEEK_END)
             for p in range(passes):
                 _check_cancel(cancel)
-                handle.seek(0)
-                scanned = 0
+                pattern_byte = patterns[p % len(patterns)]
+                os.lseek(fd, 0, os.SEEK_SET)
+                offset = 0
                 while True:
                     _check_cancel(cancel)
-                    buf = handle.read(chunk_size)
-                    if not buf:
+                    if total_size > 0 and offset >= total_size:
                         break
-                    scanned += len(buf)
-                    if device.size > 0:
-                        pct = int(((p + scanned / device.size) / passes) * 25)
+                    to_check = chunk_size if total_size <= 0 else min(chunk_size, total_size - offset)
+                    if to_check <= 0:
+                        break
+
+                    if writable:
+                        expected = bytes([pattern_byte]) * to_check
+                        os.lseek(fd, offset, os.SEEK_SET)
+                        written = os.write(fd, expected)
+                        if written <= 0:
+                            break
+                        os.fsync(fd)
+                        os.lseek(fd, offset, os.SEEK_SET)
+                        actual = os.read(fd, written)
+                        if actual != expected[: len(actual)]:
+                            bad_blocks += 1
+                            raise ValueError(
+                                f"Bad block detected on {target} at offset {offset} (pass {p + 1}, pattern 0x{pattern_byte:02X})."
+                            )
+                        step = written
+                    else:
+                        actual = os.read(fd, to_check)
+                        if not actual:
+                            break
+                        step = len(actual)
+
+                    offset += step
+                    if total_size > 0:
+                        pct = int(((p + offset / total_size) / passes) * 25)
                         progress(min(25, pct))
-        log(f"Bad-block scan passed ({passes} pass(es), 0 errors).")
+        finally:
+            os.close(fd)
+
+        log(f"Bad-block {mode_label} scan passed ({passes} pass(es), {bad_blocks} bad block(s)).")
 
 
 def write_wtg_san_policy(mount_dir: Path) -> Path:

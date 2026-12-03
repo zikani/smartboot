@@ -1,18 +1,34 @@
 {
   "format": "smartboot-res-v1",
-  "count": 26,
+  "count": 32,
   "assets": {
     "freedos/AUTOEXEC.BAT": {
       "size": 67,
       "sha256": "7cbfbda08f14812dc775b0fa0c0fa7d5272fe780391a744bb9afb8b59a0d5fb9"
     },
+    "freedos/COMMAND.COM": {
+      "size": 100,
+      "sha256": "d4a91d95cee25c2e535b7fcc9fb545122cfbfe78381b23326df4eb2381b2a599"
+    },
     "freedos/FDCONFIG.SYS": {
       "size": 44,
       "sha256": "b14b1dd67225b43c895f6f2c4b18abbd13a82cee3a09808205543aa54e2608d2"
     },
+    "freedos/KERNEL.SYS": {
+      "size": 97,
+      "sha256": "6d16fcffd437cd7f6643f13911ac2302045af3dccf7a3507fc824f0d8ff3e1e8"
+    },
+    "freedos/build_dos.py": {
+      "size": 4503,
+      "sha256": "050e4d0e9770746be019a61595b7a375531691619feaf2ed95c201e29f80fb91"
+    },
     "grub/menu.lst": {
       "size": 77,
       "sha256": "cf822f44c7927562a7363ed23652e32a749b6b92a16721be07f4df4dc7473130"
+    },
+    "grub2/boot.img": {
+      "size": 512,
+      "sha256": "50b4970644c6108fc61834b65e0cd83df5ff333803ecb90b81f786e0da5b848c"
     },
     "grub2/grub.cfg": {
       "size": 98,
@@ -31,20 +47,20 @@
       "sha256": "6acfd7799a4f54c64eeb8d086fd04a8f1b01fae203d8038c1713c7605fd4fa09"
     },
     "loc/de-DE.json": {
-      "size": 1219,
-      "sha256": "2fb2345ae12f5b452690347c2dcfe314ce1f757a1dba2558c7505fa97dcebf13"
+      "size": 2602,
+      "sha256": "83cd946c0ac611a7fbbaf92b2cbada92d0e16d3cccf3db80f583ba689d2778d8"
     },
     "loc/en-US.json": {
-      "size": 1099,
-      "sha256": "37eaad0cede33e7b51b8945fb113043817d550bec0a536b1cef3f5c57d9eb517"
+      "size": 2347,
+      "sha256": "8b0a69e7e7da5610919a286aae3e725665346c09c3f1bfa029fbb7afda2180f5"
     },
     "loc/es-ES.json": {
-      "size": 1211,
-      "sha256": "098015295c86e0590098817b7f620de9fc4709085df238b92a330bb4e06cf9e9"
+      "size": 2595,
+      "sha256": "55fcbd3ab95a656075c825950e93e35e1efe627ae98104b6a3a8d5964d2f8ead"
     },
     "loc/fr-FR.json": {
-      "size": 1256,
-      "sha256": "2b42b5206ce486a9220162e540ceee604cc6bb20719a695c3935f0ebd41b2c16"
+      "size": 2658,
+      "sha256": "efa4cdd9fc3d964da8fa7f58f6aca6e37926f6f2d261c82adef584bc7f2026ab"
     },
     "mbr/README.md": {
       "size": 301,
@@ -86,13 +102,21 @@
       "size": 180,
       "sha256": "f2b6c8361f7197d4058c6c89f554a33a954db45fa61ca5c0e1d1b040dc4d7321"
     },
+    "syslinux/ldlinux.sys": {
+      "size": 512,
+      "sha256": "c27dd8660b7f6aafc26204689e775ef59fd3b8194b3ba4d87286be6edf00367c"
+    },
+    "syslinux/menu.c32": {
+      "size": 34,
+      "sha256": "632033892a6229b39eedfb1a664f3cd9d21c7d81fba861251241cb203a3ceb59"
+    },
     "syslinux/syslinux.cfg": {
       "size": 110,
       "sha256": "94ba074e363ee1747dff2413ed6e5c161fdabdf31746f3d83e17bc606134e995"
     },
     "uefi/build_uefi_ntfs.py": {
-      "size": 4809,
-      "sha256": "63a34120fda04228c93f11298753aaf4efa2e4cb2882f965977ba943fd7336d0"
+      "size": 9515,
+      "sha256": "92830bdad19cb7060b9a4d7255c9ad40b5bfff7a35011776388c7081ebac3952"
     },
     "uefi/startup.nsh": {
       "size": 170,
@@ -100,7 +124,7 @@
     },
     "uefi/uefi-ntfs.img": {
       "size": 1048576,
-      "sha256": "8c3aefb76260be5af55f495f061d0d1eff1a5b978f059d19d83b1a84fad65bc3"
+      "sha256": "69d18b8dfa191b46aa7a98aa19c5792681106797d347ccb2308355d4a3e722a4"
     },
     "uefi/uefi_ntfs.cfg": {
       "size": 126,

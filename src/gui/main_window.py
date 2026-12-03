@@ -483,7 +483,8 @@ class MainWindow(QMainWindow):
         img_opt_lay = QVBoxLayout(self.image_option_container)
         img_opt_lay.setContentsMargins(0, 0, 0, 0)
         img_opt_lay.setSpacing(3)
-        img_opt_lay.addWidget(QLabel("Image option"))
+        self._lbl_image_opt = QLabel("Image option")
+        img_opt_lay.addWidget(self._lbl_image_opt)
         self.image_option_combo = QComboBox()
         self.image_option_combo.addItem("Standard Windows installation", "Standard Windows installation")
         self.image_option_combo.addItem("Windows To Go", "Windows To Go")
@@ -496,7 +497,8 @@ class MainWindow(QMainWindow):
         p_lay = QVBoxLayout(self.persist_container)
         p_lay.setContentsMargins(0, 0, 0, 0)
         p_lay.setSpacing(3)
-        p_lay.addWidget(QLabel("Persistent partition size"))
+        self._lbl_persist = QLabel("Persistent partition size")
+        p_lay.addWidget(self._lbl_persist)
         p_ctrl = QHBoxLayout()
         p_ctrl.setSpacing(6)
         self.persist_slider = QSlider(Qt.Orientation.Horizontal)
@@ -689,7 +691,7 @@ class MainWindow(QMainWindow):
         self.settings_btn.clicked.connect(self._open_settings)
 
         self.about_btn = self._toolbar_btn("About SmartBoot")
-        self.about_btn.clicked.connect(lambda: AboutDialog(self).exec())
+        self.about_btn.clicked.connect(lambda: AboutDialog(self, loc=self._loc).exec())
 
         self.log_btn = self._toolbar_btn("Show log")
         self.log_btn.clicked.connect(self._toggle_log)
@@ -845,9 +847,9 @@ class MainWindow(QMainWindow):
         prev_id = self.device_combo.currentData()
         self.device_combo.clear()
         if not self._devices:
-            self.device_combo.addItem("No USB drive detected", None)
+            self.device_combo.addItem(self._loc.get("no_usb_drive", "No USB drive detected"), None)
             self.save_vhd_button.setEnabled(False)
-            self._set_status("READY")
+            self._set_status(self._loc.get("ready", "READY"))
             return
         for dev in self._devices:
             self.device_combo.addItem(dev.label(), dev.device_id)
@@ -991,7 +993,7 @@ class MainWindow(QMainWindow):
     def _open_checksums(self) -> None:
         if self._selected_image is None:
             return
-        ChecksumDialog(self._selected_image, self).exec()
+        ChecksumDialog(self._selected_image, self, loc=self._loc).exec()
 
     # ------------------------------------------------------------------
     # Start / Cancel / Write orchestration
@@ -1032,14 +1034,14 @@ class MainWindow(QMainWindow):
 
         write_mode = "iso"
         if boot_sel == "iso" and self._image_info and self._image_info.is_hybrid:
-            dlg = WriteModeDialog(self._selected_image.name, self)
+            dlg = WriteModeDialog(self._selected_image.name, self, loc=self._loc)
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return
             write_mode = dlg.selected_mode()
 
         win_custom = WindowsCustomizeOptions()
         if boot_sel == "iso" and write_mode == "iso" and self._image_info and self._image_info.looks_like_windows:
-            wue = WindowsExperienceDialog(self)
+            wue = WindowsExperienceDialog(self, loc=self._loc)
             if wue.exec() != QDialog.DialogCode.Accepted:
                 return
             win_custom = wue.get_options()
@@ -1139,8 +1141,24 @@ class MainWindow(QMainWindow):
         self._lbl_device.setText(loc.get("device", "Device"))
         self._lbl_boot.setText(loc.get("boot_selection", "Boot selection"))
         self.select_button.setText(loc.get("select", "SELECT"))
+        self._lbl_image_opt.setText(loc.get("image_option", "Image option"))
+        self._lbl_persist.setText(loc.get("persistent_size", "Persistent partition size"))
         self._lbl_scheme.setText(loc.get("partition_scheme", "Partition scheme"))
         self._lbl_target.setText(loc.get("target_system", "Target system"))
+
+        if not self._devices and self.device_combo.count() > 0 and self.device_combo.currentData() is None:
+            self.device_combo.setItemText(0, loc.get("no_usb_drive", "No USB drive detected"))
+        if self._selected_image is None:
+            self.boot_combo.setItemText(0, loc.get("boot_iso_prompt", "Disk or ISO image (Please select)"))
+        non_boot_idx = self.boot_combo.findData("non_bootable")
+        if non_boot_idx >= 0:
+            self.boot_combo.setItemText(non_boot_idx, loc.get("boot_non_bootable", "Non bootable"))
+        auto_idx = self.scheme_combo.findData("auto")
+        if auto_idx >= 0:
+            self.scheme_combo.setItemText(auto_idx, loc.get("scheme_auto", "Automatic"))
+        clust_idx = self.cluster_combo.findData(4096)
+        if clust_idx >= 0:
+            self.cluster_combo.setItemText(clust_idx, loc.get("bytes_default", "4096 bytes (Default)"))
 
         drv_key = "hide_adv_drive" if self.adv_drive_toggle.isChecked() else "show_adv_drive"
         drv_def = "▾  Hide advanced drive properties" if self.adv_drive_toggle.isChecked() else "▸  Show advanced drive properties"
@@ -1164,6 +1182,7 @@ class MainWindow(QMainWindow):
 
         self._hdr_status.setText(loc.get("status", "Status"))
         self.start_button.setText(loc.get("start", "START"))
+        self._log_dialog.apply_localization(loc)
         if self._write_running():
             self.close_button.setText(loc.get("cancel", "CANCEL"))
         else:
@@ -1177,7 +1196,7 @@ class MainWindow(QMainWindow):
         self._append_log(f"Application locale set to: {lang}")
 
     def _open_settings(self) -> None:
-        dlg = SettingsDialog(self._dark_mode, self._expand_advanced_default, self)
+        dlg = SettingsDialog(self._dark_mode, self._expand_advanced_default, self, loc=self._loc)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._dark_mode = bool(dlg.theme_combo.currentData())
             self._expand_advanced_default = dlg.expand_chk.isChecked()
