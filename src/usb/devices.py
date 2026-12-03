@@ -34,14 +34,14 @@ def format_size(size: int) -> str:
     return f"{size / (1024 ** 2):.0f} MB"
 
 
-def list_usb_devices() -> list[UsbDevice]:
+def list_usb_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
     """Return USB disks. System disks are not included."""
     if sys.platform == "win32":
-        return _windows_devices()
+        return _windows_devices(include_usb_hdd=include_usb_hdd)
     if sys.platform == "darwin":
-        return _darwin_devices()
+        return _darwin_devices(include_usb_hdd=include_usb_hdd)
     if sys.platform.startswith("linux"):
-        return _linux_devices()
+        return _linux_devices(include_usb_hdd=include_usb_hdd)
     raise UsbQueryError(f"Unsupported platform: {sys.platform}")
 
 
@@ -73,10 +73,15 @@ def _run(args: list[str], *, binary: bool = False) -> str | bytes:
         raise UsbQueryError(message) from exc
 
 
-def _windows_devices() -> list[UsbDevice]:
+def _windows_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
+    filter_expr = (
+        "$_.InterfaceType -eq 'USB' -or $_.PNPDeviceID -like 'USB*'"
+        if include_usb_hdd
+        else "($_.InterfaceType -eq 'USB' -or $_.PNPDeviceID -like 'USB*') -and $_.MediaType -match 'Removable'"
+    )
     script = (
         "Get-CimInstance Win32_DiskDrive | "
-        "Where-Object { $_.InterfaceType -eq 'USB' -or $_.PNPDeviceID -like 'USB*' } | "
+        f"Where-Object {{ {filter_expr} }} | "
         "Select-Object DeviceID, Model, Size | ConvertTo-Json -Compress"
     )
     raw = str(_run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script])).strip()
@@ -97,7 +102,7 @@ def _windows_devices() -> list[UsbDevice]:
     return devices
 
 
-def _linux_devices() -> list[UsbDevice]:
+def _linux_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
     raw = str(
         _run(
             [
@@ -118,9 +123,13 @@ def _linux_devices() -> list[UsbDevice]:
         if row.get("type") != "disk":
             continue
         removable = bool(row.get("rm"))
-        usb = str(row.get("tran") or "") == "usb"
-        if not (removable or usb):
-            continue
+        usb = str(row.get("tran") or "").lower() == "usb"
+        if include_usb_hdd:
+            if not (removable or usb):
+                continue
+        else:
+            if not removable:
+                continue
         device_id = str(row.get("path") or "")
         if not device_id or device_id == "/dev/sda":
             continue
@@ -129,8 +138,9 @@ def _linux_devices() -> list[UsbDevice]:
     return devices
 
 
-def _darwin_devices() -> list[UsbDevice]:
-    raw = _run(["diskutil", "list", "-plist", "external"], binary=True)
+def _darwin_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
+    args = ["diskutil", "list", "-plist"] if include_usb_hdd else ["diskutil", "list", "-plist", "external"]
+    raw = _run(args, binary=True)
     if not isinstance(raw, bytes):
         raw = raw.encode("utf-8")
     try:

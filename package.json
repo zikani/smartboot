@@ -1,0 +1,12 @@
+{
+  "name": "smartboot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "build": "python3 -m compileall -q main.py src",
+    "lint": "python3 -m compileall -q main.py src"
+  }
+}
