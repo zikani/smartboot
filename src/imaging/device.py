@@ -398,6 +398,54 @@ def detect_device_locks(device: UsbDevice, app_root: Optional[Path] = None) -> l
     return locks
 
 
+def release_device_locks(device: UsbDevice, app_root: Optional[Path] = None) -> tuple[int, list[str]]:
+    """Attempt to release open handles/mounts on the target removable device."""
+    before = detect_device_locks(device, app_root)
+    released = 0
+    details: list[str] = []
+
+    if sys.platform == "win32":
+        m = _disk_number(_normalize_device_path(device.device_id))
+        if m is not None and m != 0:
+            try:
+                _dismount_disk(m)
+                released += max(1, len(before))
+                details.append(f"Dismounted Windows PhysicalDrive{m}")
+            except DeviceError as exc:
+                details.append(str(exc))
+        return released, details
+
+    if sys.platform == "darwin":
+        blk = device.device_id.strip().replace("/dev/rdisk", "/dev/disk", 1)
+        if _SAFE_DARWIN_DEV_RE.match(blk) and blk != "/dev/disk0" and shutil.which("diskutil"):
+            proc = subprocess.run(["diskutil", "unmountDisk", "force", blk], capture_output=True, text=True, timeout=20)
+            if proc.returncode == 0:
+                released += max(1, len(before))
+                details.append(f"Unmounted {blk}")
+        return released, details
+
+    path = device.device_id.strip()
+    if not _SAFE_LINUX_DEV_RE.match(path) or path == "/dev/sda" or not os.path.exists(path):
+        return 0, [f"No releasable mount/handle found for {path}"]
+
+    sep = "p" if path[-1].isdigit() else ""
+    for i in range(1, 16):
+        part = f"{path}{sep}{i}"
+        if os.path.exists(part) and shutil.which("umount"):
+            subprocess.run(["umount", "-f", part], capture_output=True, timeout=10)
+    if shutil.which("umount"):
+        subprocess.run(["umount", "-f", path], capture_output=True, timeout=10)
+    if before and shutil.which("fuser"):
+        proc = subprocess.run(["fuser", "-km", path], capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0:
+            released += len(before)
+            details.append(f"Released processes locking {path}")
+    after = detect_device_locks(device, app_root)
+    if not details:
+        details.append(f"Active locks remaining: {len(after)}")
+    return released, details
+
+
 def is_admin() -> bool:
     if sys.platform != "win32":
         return os.geteuid() == 0 if hasattr(os, "geteuid") else False

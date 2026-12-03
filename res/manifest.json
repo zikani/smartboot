@@ -1,6 +1,6 @@
 {
   "format": "smartboot-res-v1",
-  "count": 32,
+  "count": 36,
   "assets": {
     "freedos/AUTOEXEC.BAT": {
       "size": 67,
@@ -47,20 +47,36 @@
       "sha256": "6acfd7799a4f54c64eeb8d086fd04a8f1b01fae203d8038c1713c7605fd4fa09"
     },
     "loc/de-DE.json": {
-      "size": 2602,
-      "sha256": "83cd946c0ac611a7fbbaf92b2cbada92d0e16d3cccf3db80f583ba689d2778d8"
+      "size": 2751,
+      "sha256": "bc41ca325a2a8e211a4e186550e8df05f955d68931b947ec2dd124ecd53e9a03"
     },
     "loc/en-US.json": {
-      "size": 2347,
-      "sha256": "8b0a69e7e7da5610919a286aae3e725665346c09c3f1bfa029fbb7afda2180f5"
+      "size": 2472,
+      "sha256": "8764952139d0f7ab24add20d0a286d0604eabadac8ef9286b5d0e353337d7c41"
     },
     "loc/es-ES.json": {
-      "size": 2595,
-      "sha256": "55fcbd3ab95a656075c825950e93e35e1efe627ae98104b6a3a8d5964d2f8ead"
+      "size": 2727,
+      "sha256": "d72930be1041d868f5a22276846c20c7edcca621e19962d38068c860f911b200"
     },
     "loc/fr-FR.json": {
-      "size": 2658,
-      "sha256": "efa4cdd9fc3d964da8fa7f58f6aca6e37926f6f2d261c82adef584bc7f2026ab"
+      "size": 2801,
+      "sha256": "0b102ddde1ce433c7ba35e8873f97fdf8828fac7724115847a4764306693aa8b"
+    },
+    "loc/ja-JP.json": {
+      "size": 3006,
+      "sha256": "ce7cb5ec13ee4da9c0b3452ba3644d94220e1b09dc8c265a51dd5a80a5dd5376"
+    },
+    "loc/pt-BR.json": {
+      "size": 2666,
+      "sha256": "15bb86a3ee45b7a184871fb005f0ad3447d3abe9fad7313ea7e670df5216257f"
+    },
+    "loc/ru-RU.json": {
+      "size": 3628,
+      "sha256": "4b17db9ee74d92093270576ac127194c60ebb35855b7c3f3cab3db94c5b6299e"
+    },
+    "loc/zh-CN.json": {
+      "size": 2435,
+      "sha256": "3a80df42b0a3b29c9328efca702aa78645487ebc44b5e28f24ef676340e0ffd8"
     },
     "mbr/README.md": {
       "size": 301,

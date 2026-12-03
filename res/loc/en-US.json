@@ -44,6 +44,8 @@
   "dlg_wue_local": "Create a local account with username:",
   "dlg_wue_telemetry": "Disable data collection (Skip privacy questions)",
   "dlg_wue_bitlocker": "Disable BitLocker automatic device encryption",
+  "dlg_wue_region": "Set a regional option to the same values as this user's",
+  "dlg_download_title": "Download ISO Image",
   "dlg_settings_title": "Settings",
   "dlg_settings_theme": "Appearance:",
   "dlg_settings_expand": "Expand advanced panels by default",

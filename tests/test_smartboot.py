@@ -19,7 +19,9 @@ _TEST_QT_APP = None
 
 from bootloader.installer import BootloaderInstaller, build_mbr_boot_code, validate_pe_efi_binary
 from gui.settings import AppSettings, SettingsStore
-from imaging.compressed import is_compressed_image, open_image_stream
+from imaging.compressed import build_vhd_footer, is_compressed_image, open_image_stream
+from imaging.device import detect_device_locks, release_device_locks
+from imaging.downloader import OFFICIAL_ISO_CATALOG, download_image_file
 from imaging.formatter import (
     build_minimal_ico,
     darwin_diskutil_command,
@@ -36,6 +38,7 @@ from imaging.writer import (
     build_autounattend_xml,
     verify_written_tree,
     write_wtg_san_policy,
+    zero_mbr_gpt_sectors,
 )
 from usb.devices import UsbDevice
 
@@ -118,6 +121,34 @@ class TestSmartBootFeatures(unittest.TestCase):
                 data = stream.read()
                 self.assertEqual(data, raw_iso.read_bytes())
 
+    def test_vhd_footer_streaming_and_zst_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            zst_path = Path(tmp) / "distro.img.zst"
+            zst_path.write_bytes(b"\x28\xB5\x2F\xFD")
+            self.assertTrue(is_compressed_image(zst_path))
+
+            raw_iso = Path(tmp) / "disk.iso"
+            _make_minimal_iso(raw_iso, label="VHD_ISO")
+            raw_bytes = raw_iso.read_bytes()
+            footer = build_vhd_footer(len(raw_bytes))
+            self.assertEqual(len(footer), 512)
+            self.assertEqual(footer[:8], b"conectix")
+            self.assertEqual(footer[28:32], b"smbt")
+            self.assertEqual(struct.unpack(">I", footer[60:64])[0], 2)
+
+            # Verify one's-complement checksum over 512-byte VHD footer
+            stored_cksum = struct.unpack(">I", footer[64:68])[0]
+            zeroed = bytearray(footer)
+            zeroed[64:68] = b"\x00\x00\x00\x00"
+            self.assertEqual(stored_cksum, (~sum(zeroed)) & 0xFFFFFFFF)
+
+            vhd_path = Path(tmp) / "disk.vhd"
+            vhd_path.write_bytes(raw_bytes + footer)
+            self.assertTrue(is_compressed_image(vhd_path))
+            with open_image_stream(vhd_path) as (stream, est_size):
+                self.assertEqual(est_size, len(raw_bytes))
+                self.assertEqual(stream.read(), raw_bytes)
+
     def test_checksums_all_algorithms(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "sample.img"
@@ -145,6 +176,21 @@ class TestSmartBootFeatures(unittest.TestCase):
             self.assertIn("-F", cmd)
             self.assertIn("32", cmd)
 
+        self.assertEqual(sanitize_volume_label("legacy dos", "FAT"), "LEGACY DOS")
+        self.assertEqual(sanitize_volume_label("Enterprise_ReFS_Volume", "ReFS"), "Enterprise_ReFS_Volume")
+        fat16_cmd = linux_mkfs_command("/dev/sdb1", "FAT", "MYFAT", cluster_size=4096)
+        if fat16_cmd is not None:
+            self.assertIn("-F", fat16_cmd)
+            self.assertIn("16", fat16_cmd)
+        refs_script, _ = windows_diskpart_script(
+            disk_num=3,
+            device_size=16 * 1024**3,
+            scheme="gpt",
+            filesystem="ReFS",
+            label="WINREFS",
+        )
+        self.assertIn("fs=refs", refs_script)
+
     def test_wue_autounattend_wtg_and_verify_tree(self) -> None:
         opts = WindowsCustomizeOptions(
             enabled=True,
@@ -154,6 +200,7 @@ class TestSmartBootFeatures(unittest.TestCase):
             disable_bitlocker=True,
             create_local_account=True,
             local_username="LocalAdmin",
+            same_region=True,
         )
         xml = build_autounattend_xml(opts)
         self.assertIn("BypassTPMCheck", xml)
@@ -161,6 +208,9 @@ class TestSmartBootFeatures(unittest.TestCase):
         self.assertIn("PreventDeviceEncryption", xml)
         self.assertIn("LocalAdmin", xml)
         self.assertIn("<ProtectYourPC>3</ProtectYourPC>", xml)
+        self.assertIn("Microsoft-Windows-International-Core", xml)
+        self.assertIn("<UILanguage>", xml)
+        self.assertIn("<UserLocale>", xml)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -191,8 +241,12 @@ class TestSmartBootFeatures(unittest.TestCase):
             for boot_sel, expected_files in (
                 ("freedos", ("KERNEL.SYS", "COMMAND.COM", "AUTOEXEC.BAT", "FDCONFIG.SYS")),
                 ("msdos", ("IO.SYS", "MSDOS.SYS", "COMMAND.COM", "CONFIG.SYS", "AUTOEXEC.BAT")),
+                ("syslinux4", ("boot/syslinux/ldlinux.sys", "boot/syslinux/menu.c32", "boot/syslinux/syslinux.cfg")),
                 ("syslinux", ("boot/syslinux/ldlinux.sys", "boot/syslinux/menu.c32", "boot/syslinux/syslinux.cfg")),
                 ("grub2", ("boot/grub/grub.cfg", "boot/grub/menu.lst")),
+                ("grub4dos", ("grldr", "menu.lst")),
+                ("reactos", ("freeldr.sys", "freeldr.ini")),
+                ("uefi_shell", ("EFI/BOOT/BOOTX64.EFI", "EFI/BOOT/BOOTAA64.EFI", "startup.nsh")),
             ):
                 sub = Path(tmp) / boot_sel
                 sub.mkdir()
@@ -206,6 +260,8 @@ class TestSmartBootFeatures(unittest.TestCase):
                 for rel in expected_files:
                     self.assertTrue((sub / rel).is_file(), f"{boot_sel} missing {rel}")
                     self.assertGreater((sub / rel).stat().st_size, 0)
+            self.assertTrue(validate_pe_efi_binary(Path(tmp) / "uefi_shell" / "EFI/BOOT/BOOTX64.EFI"))
+            self.assertTrue(validate_pe_efi_binary(Path(tmp) / "uefi_shell" / "EFI/BOOT/BOOTAA64.EFI"))
 
     def test_system_disk_always_refused(self) -> None:
         writer = ImageWriter(BootloaderInstaller(ROOT))
@@ -263,7 +319,24 @@ class TestSmartBootFeatures(unittest.TestCase):
         self.assertEqual(w.scheme_combo.itemText(w.scheme_combo.findData("auto")), "Automatisch")
         self.assertEqual(w._log_dialog.windowTitle(), "Protokoll")
 
-        from gui.dialogs import SettingsDialog, WindowsExperienceDialog
+        for expected_boot in ("syslinux4", "grub4dos", "reactos", "uefi_shell"):
+            self.assertGreaterEqual(w.boot_combo.findData(expected_boot), 0, f"Missing boot_combo {expected_boot}")
+        for expected_fs in ("FAT", "ReFS"):
+            self.assertGreaterEqual(w.fs_combo.findData(expected_fs), 0, f"Missing fs_combo {expected_fs}")
+
+        w._cheat_force_large_fat32()
+        self.assertEqual(w.fs_combo.currentData(), "Large FAT32")
+        w._cheat_dual_bios_uefi()
+        self.assertEqual(w.target_combo.currentData(), "BIOS or UEFI")
+        w._cheat_toggle_bad_blocks()
+        self.assertTrue(w.chk_bad_blocks.isChecked())
+        self.assertEqual(w.bad_passes_combo.currentData(), 4)
+        w._cheat_force_wue()
+        self.assertTrue(w._force_wue)
+        w._cheat_toggle_zero_wipe()
+        self.assertTrue(w._force_zero_wipe)
+
+        from gui.dialogs import DownloadIsoDialog, SettingsDialog, WindowsExperienceDialog
 
         sd = SettingsDialog(False, False, w, loc=w._loc)
         self.assertEqual(sd.windowTitle(), "Einstellungen")
@@ -271,6 +344,9 @@ class TestSmartBootFeatures(unittest.TestCase):
         wue = WindowsExperienceDialog(w, loc=w._loc)
         self.assertEqual(wue.windowTitle(), "Windows-Benutzererfahrung")
         wue.close()
+        dl = DownloadIsoDialog(parent=w, loc=w._loc)
+        self.assertEqual(dl.windowTitle(), "ISO-Abbild herunterladen")
+        dl.close()
         w.close()
         app.processEvents()
         w.deleteLater()
@@ -321,6 +397,57 @@ class TestSmartBootFeatures(unittest.TestCase):
             )
             self.assertTrue(any("write-read-verify" in line for line in logs))
             self.assertEqual(backing.read_bytes(), b"\xFF" * (64 * 1024))
+
+            # Pre-format MBR/GPT zero wipe helper
+            backing.write_bytes(b"\xAA" * (2 * 1024 * 1024))
+            ok_wipe = zero_mbr_gpt_sectors(UsbDevice(str(backing), "Loop", 2 * 1024 * 1024), logs.append)
+            self.assertTrue(ok_wipe)
+            wiped = backing.read_bytes()
+            self.assertEqual(wiped[:1024], b"\x00" * 1024)
+            self.assertEqual(wiped[-4096:], b"\x00" * 4096)
+
+    def test_http_iso_downloader_and_lock_release(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        payload = b"SMARTBOOT_HTTP_STREAM_PAYLOAD" * 2048
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        self.assertGreaterEqual(len(OFFICIAL_ISO_CATALOG), 3)
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "test.iso"
+                seen_progress: list[tuple[int, int]] = []
+                out = download_image_file(
+                    f"http://127.0.0.1:{port}/test.iso",
+                    dest,
+                    progress_cb=lambda d, tot: seen_progress.append((d, tot)),
+                )
+                self.assertEqual(out.read_bytes(), payload)
+                self.assertGreater(len(seen_progress), 0)
+                self.assertEqual(seen_progress[-1], (len(payload), len(payload)))
+
+                with self.assertRaises(ValueError):
+                    download_image_file("ftp://example.com/bad.iso", dest)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        rel_count, rel_info = release_device_locks(UsbDevice("/dev/nonexistent_smartboot", "Test", 1024**3), ROOT)
+        self.assertEqual(rel_count, 0)
+        self.assertIsInstance(rel_info, list)
 
     def test_res_assets_bundle_and_localization(self) -> None:
         from imaging.device import detect_device_locks
@@ -385,8 +512,22 @@ class TestSmartBootFeatures(unittest.TestCase):
         self.assertIsInstance(locks, list)
 
         locales = list_locales(ROOT)
-        self.assertIn("English (en-US)", locales)
-        self.assertIn("Deutsch (de-DE)", locales)
+        self.assertEqual(len(locales), 8)
+        for expected_loc in (
+            "English (en-US)",
+            "Deutsch (de-DE)",
+            "Français (fr-FR)",
+            "Español (es-ES)",
+            "日本語 (ja-JP)",
+            "简体中文 (zh-CN)",
+            "Português (pt-BR)",
+            "Русский (ru-RU)",
+        ):
+            self.assertIn(expected_loc, locales)
+        en_keys = set(load_locale("English (en-US)", ROOT).keys())
+        for loc_name in locales:
+            loc_keys = set(load_locale(loc_name, ROOT).keys())
+            self.assertEqual(loc_keys, en_keys, f"Locale key mismatch in {loc_name}")
         fr = load_locale("Français (fr-FR)", ROOT)
         self.assertEqual(fr.get("close"), "FERMER")
 

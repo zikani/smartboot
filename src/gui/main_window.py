@@ -40,6 +40,7 @@ from bootloader.installer import BootloaderInstaller
 from gui.dialogs import (
     AboutDialog,
     ChecksumDialog,
+    DownloadIsoDialog,
     LogDialog,
     SettingsDialog,
     WindowsExperienceDialog,
@@ -49,6 +50,7 @@ from gui.elevation import is_elevated, relaunch_elevated
 from gui.icons import get_icon
 from gui.settings import AppSettings, SettingsStore
 from gui.worker import DeviceScanThread, IsoProbeThread, WriteThread
+from imaging.compressed import build_vhd_footer
 from imaging.iso import ImageInfo
 from imaging.writer import ImageWriter, WindowsCustomizeOptions, WriteRequest
 from resources import list_locales, load_locale
@@ -299,7 +301,7 @@ QFrame#hLine {
 }
 """
 
-_SUPPORTED_EXTS = (".iso", ".img", ".dd", ".bin", ".gz", ".xz", ".bz2", ".zip")
+_SUPPORTED_EXTS = (".iso", ".img", ".dd", ".bin", ".gz", ".xz", ".bz2", ".zst", ".zip", ".vhd")
 
 _CLUSTER_SIZES = [
     ("4096 bytes (Default)", 4096),
@@ -315,9 +317,11 @@ _CLUSTER_SIZES = [
 _FILESYSTEMS = [
     ("FAT32 (Default)", "FAT32"),
     ("Large FAT32", "Large FAT32"),
+    ("FAT", "FAT"),
     ("NTFS", "NTFS"),
     ("exFAT", "exFAT"),
     ("UDF", "UDF"),
+    ("ReFS", "ReFS"),
     ("ext4", "ext4"),
     ("ext3", "ext3"),
     ("ext2", "ext2"),
@@ -348,6 +352,8 @@ class MainWindow(QMainWindow):
         self._language = self._settings.language
         self._loc: dict[str, str] = load_locale(self._language, self.app_root)
         self._op_start_ts: float | None = None
+        self._force_wue = False
+        self._force_zero_wipe = False
 
         preset = preset or {}
         self._preset_device_id = preset.get("device")
@@ -431,7 +437,7 @@ class MainWindow(QMainWindow):
 
         self.save_vhd_button = QToolButton()
         self.save_vhd_button.setFixedSize(26, 26)
-        self.save_vhd_button.setToolTip("Save drive to an image file (.img)")
+        self.save_vhd_button.setToolTip("Save drive to an image file (.vhd / .img)")
         self.save_vhd_button.clicked.connect(self._save_device_image)
 
         dev_row.addWidget(self.device_combo, 1)
@@ -449,8 +455,12 @@ class MainWindow(QMainWindow):
         self.boot_combo.addItem("Disk or ISO image (Please select)", "iso")
         self.boot_combo.addItem("FreeDOS", "freedos")
         self.boot_combo.addItem("MS-DOS", "msdos")
+        self.boot_combo.addItem("Syslinux 4.07", "syslinux4")
         self.boot_combo.addItem("Syslinux 6.04", "syslinux")
         self.boot_combo.addItem("GRUB 2.06", "grub2")
+        self.boot_combo.addItem("GRUB4DOS", "grub4dos")
+        self.boot_combo.addItem("ReactOS", "reactos")
+        self.boot_combo.addItem("UEFI Shell", "uefi_shell")
         self.boot_combo.addItem("Non bootable", "non_bootable")
         self.boot_combo.currentIndexChanged.connect(self._on_boot_selection_changed)
 
@@ -802,7 +812,7 @@ class MainWindow(QMainWindow):
     def _on_fs_changed(self) -> None:
         fs = str(self.fs_combo.currentData())
         cleaned = re.sub(r'[\\/:*?"<>|]+', "_", self.volume_label_edit.text().strip() or "SMARTBOOT")
-        if fs in ("FAT32", "Large FAT32"):
+        if fs in ("FAT", "FAT32", "Large FAT32"):
             self.volume_label_edit.setMaxLength(11)
             self.volume_label_edit.setText(cleaned.upper()[:11])
         elif fs == "exFAT":
@@ -884,21 +894,31 @@ class MainWindow(QMainWindow):
         dev = self._selected_device()
         if dev is None:
             return
+        default_name = f"{dev.description.replace(' ', '_') or 'usb_backup'}.vhd"
         dest, _ = QFileDialog.getSaveFileName(
             self,
             "Save USB drive to image",
-            f"{dev.description.replace(' ', '_') or 'usb_backup'}.img",
-            "Disk image (*.img);;All files (*.*)",
+            default_name,
+            "Virtual Hard Disk (*.vhd);;Disk image (*.img);;All files (*.*)",
         )
         if not dest:
             return
         try:
+            total_written = 0
             with open(dev.device_id, "rb") as src, open(dest, "wb") as out:
                 while True:
                     buf = src.read(1024 * 1024)
                     if not buf:
                         break
                     out.write(buf)
+                    total_written += len(buf)
+                if dest.lower().endswith(".vhd") and total_written > 0:
+                    rem = total_written % 512
+                    if rem:
+                        pad = 512 - rem
+                        out.write(b"\x00" * pad)
+                        total_written += pad
+                    out.write(build_vhd_footer(total_written))
             self._append_log(f"Saved drive backup to {dest}")
             QMessageBox.information(self, "SmartBoot", f"Image saved to:\n{dest}")
         except OSError as exc:
@@ -914,7 +934,7 @@ class MainWindow(QMainWindow):
             self,
             "Select disk or ISO image",
             start_dir,
-            "Disk images (*.iso *.img *.dd *.bin *.gz *.xz *.bz2 *.zip);;All files (*.*)",
+            "Disk images (*.iso *.img *.dd *.bin *.gz *.xz *.bz2 *.zst *.zip *.vhd);;All files (*.*)",
         )
         if path:
             p = Path(path)
@@ -926,6 +946,10 @@ class MainWindow(QMainWindow):
         sel_act = QAction("Select disk or ISO image…", self)
         sel_act.triggered.connect(self.browse_image)
         menu.addAction(sel_act)
+
+        dl_act = QAction("Download image online…", self)
+        dl_act.triggered.connect(self._open_download_dialog)
+        menu.addAction(dl_act)
 
         if self._recent_images:
             menu.addSeparator()
@@ -943,6 +967,13 @@ class MainWindow(QMainWindow):
 
         pos = self.select_button.mapToGlobal(self.select_button.rect().bottomLeft())
         menu.exec(pos)
+
+    def _open_download_dialog(self) -> None:
+        start_dir = Path(self._settings.last_iso_dir) if (self._settings.last_iso_dir and os.path.isdir(self._settings.last_iso_dir)) else None
+        dlg = DownloadIsoDialog(download_dir=start_dir, parent=self, loc=self._loc)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.downloaded_path is not None:
+            self._settings.last_iso_dir = str(dlg.downloaded_path.parent)
+            self._load_image(dlg.downloaded_path)
 
     def _load_image(self, path: Path) -> None:
         if not path.is_file():
@@ -1047,7 +1078,7 @@ class MainWindow(QMainWindow):
             write_mode = dlg.selected_mode()
 
         win_custom = WindowsCustomizeOptions()
-        if boot_sel == "iso" and write_mode == "iso" and self._image_info and self._image_info.looks_like_windows:
+        if boot_sel == "iso" and write_mode == "iso" and ((self._image_info and self._image_info.looks_like_windows) or self._force_wue):
             wue = WindowsExperienceDialog(self, loc=self._loc)
             if wue.exec() != QDialog.DialogCode.Accepted:
                 return
@@ -1093,6 +1124,7 @@ class MainWindow(QMainWindow):
             smartboot_mbr_bios_id=str(self.bios_id_combo.currentData() or "0x80"),
             verify_after_write=self.chk_verify.isChecked(),
             uefi_ntfs_helper=(str(self.fs_combo.currentData()) == "NTFS" and str(self.scheme_combo.currentData()) == "gpt"),
+            force_zero_wipe=self._force_zero_wipe,
         )
 
         thread = WriteThread(self._writer, request, self._cancel, self)
@@ -1132,7 +1164,16 @@ class MainWindow(QMainWindow):
     def _show_language_menu(self) -> None:
         menu = QMenu(self)
         discovered = list(list_locales(self.app_root).keys())
-        langs = discovered or ["English (en-US)", "Deutsch (de-DE)", "Français (fr-FR)", "Español (es-ES)"]
+        langs = discovered or [
+            "English (en-US)",
+            "Deutsch (de-DE)",
+            "Español (es-ES)",
+            "Français (fr-FR)",
+            "日本語 (ja-JP)",
+            "Português (pt-BR)",
+            "Русский (ru-RU)",
+            "简体中文 (zh-CN)",
+        ]
         for lang in langs:
             act = QAction(lang, self)
             act.setCheckable(True)
@@ -1275,6 +1316,9 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("F5"), self, activated=self.refresh_devices)
         QShortcut(QKeySequence("Alt+F"), self, activated=self._cheat_force_large_fat32)
         QShortcut(QKeySequence("Alt+E"), self, activated=self._cheat_dual_bios_uefi)
+        QShortcut(QKeySequence("Alt+B"), self, activated=self._cheat_toggle_bad_blocks)
+        QShortcut(QKeySequence("Alt+W"), self, activated=self._cheat_force_wue)
+        QShortcut(QKeySequence("Alt+Z"), self, activated=self._cheat_toggle_zero_wipe)
 
     def _cheat_force_large_fat32(self) -> None:
         idx = self.fs_combo.findData("Large FAT32")
@@ -1287,6 +1331,23 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.target_combo.setCurrentIndex(idx)
             self._append_log("Cheat Mode (Alt+E): Enabled BIOS or UEFI dual target.")
+
+    def _cheat_toggle_bad_blocks(self) -> None:
+        new_state = not self.chk_bad_blocks.isChecked()
+        self.chk_bad_blocks.setChecked(new_state)
+        if new_state:
+            idx = self.bad_passes_combo.findData(4)
+            if idx >= 0:
+                self.bad_passes_combo.setCurrentIndex(idx)
+        self._append_log(f"Cheat Mode (Alt+B): 4-pass bad-block scan {'enabled' if new_state else 'disabled'}.")
+
+    def _cheat_force_wue(self) -> None:
+        self._force_wue = not self._force_wue
+        self._append_log(f"Cheat Mode (Alt+W): Forced Windows User Experience dialog {'enabled' if self._force_wue else 'disabled'}.")
+
+    def _cheat_toggle_zero_wipe(self) -> None:
+        self._force_zero_wipe = not self._force_zero_wipe
+        self._append_log(f"Cheat Mode (Alt+Z): Pre-format MBR/GPT zero wipe {'enabled' if self._force_zero_wipe else 'disabled'}.")
 
     def _restore_settings(self) -> None:
         self.chk_usb_hdd.blockSignals(True)

@@ -2,6 +2,7 @@
 - ChecksumDialog (MD5, SHA1, SHA256, SHA512 + expected hash verification)
 - WriteModeDialog (ISOHybrid prompt: ISO Image mode vs DD Image mode)
 - WindowsExperienceDialog (Windows 11/10 autounattend customizations)
+- DownloadIsoDialog (Streaming HTTP/HTTPS OS image downloader)
 - LogDialog (Separate live log window with Save, Copy, Clear)
 - SettingsDialog (Theme and advanced panels behavior)
 - AboutDialog
@@ -36,9 +37,11 @@ from PyQt6.QtWidgets import (
 )
 
 from gui.icons import get_icon
-from gui.worker import ChecksumThread
+from gui.worker import ChecksumThread, DownloadThread
+from imaging.downloader import OFFICIAL_ISO_CATALOG
 from imaging.iso import ChecksumResult
 from imaging.writer import WindowsCustomizeOptions
+from usb.devices import format_size
 
 
 class ChecksumDialog(QDialog):
@@ -220,6 +223,7 @@ class WindowsExperienceDialog(QDialog):
 
         self._disable_telemetry = QCheckBox(L.get("dlg_wue_telemetry", "Disable data collection (Skip privacy questions)"))
         self._disable_bitlocker = QCheckBox(L.get("dlg_wue_bitlocker", "Disable BitLocker automatic device encryption"))
+        self._same_region = QCheckBox(L.get("dlg_wue_region", "Set a regional option to the same values as this user's"))
 
         layout.addWidget(self._bypass_tpm)
         layout.addWidget(self._bypass_msa)
@@ -231,6 +235,7 @@ class WindowsExperienceDialog(QDialog):
 
         layout.addWidget(self._disable_telemetry)
         layout.addWidget(self._disable_bitlocker)
+        layout.addWidget(self._same_region)
 
         btns = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -247,6 +252,7 @@ class WindowsExperienceDialog(QDialog):
                 self._create_local.isChecked(),
                 self._disable_telemetry.isChecked(),
                 self._disable_bitlocker.isChecked(),
+                self._same_region.isChecked(),
             ]
         )
         return WindowsCustomizeOptions(
@@ -257,7 +263,144 @@ class WindowsExperienceDialog(QDialog):
             disable_bitlocker=self._disable_bitlocker.isChecked(),
             create_local_account=self._create_local.isChecked(),
             local_username=self._user_edit.text().strip(),
+            same_region=self._same_region.isChecked(),
         )
+
+
+class DownloadIsoDialog(QDialog):
+    """Streaming HTTP/HTTPS official OS/utility image downloader dialog."""
+
+    def __init__(self, download_dir: Optional[Path] = None, parent=None, loc: Optional[dict[str, str]] = None) -> None:
+        super().__init__(parent)
+        L = loc or {}
+        self.setWindowTitle(L.get("dlg_download_title", "Download ISO Image"))
+        self.setMinimumWidth(520)
+        self._dir = download_dir or (Path.home() / "Downloads")
+        self._thread: Optional[DownloadThread] = None
+        self.downloaded_path: Optional[Path] = None
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self._catalog_combo = QComboBox()
+        for item in OFFICIAL_ISO_CATALOG:
+            self._catalog_combo.addItem(item.display_label(), item)
+        self._catalog_combo.addItem("Custom HTTPS/HTTP URL…", None)
+        self._catalog_combo.currentIndexChanged.connect(self._on_catalog_changed)
+        form.addRow("Image:", self._catalog_combo)
+
+        self._url_edit = QLineEdit()
+        self._url_edit.setPlaceholderText("https://...")
+        form.addRow("URL:", self._url_edit)
+
+        dest_row = QHBoxLayout()
+        self._dest_edit = QLineEdit()
+        browse_btn = QPushButton("Browse…")
+        browse_btn.clicked.connect(self._browse_dest)
+        dest_row.addWidget(self._dest_edit, 1)
+        dest_row.addWidget(browse_btn)
+        form.addRow("Save to:", dest_row)
+        layout.addLayout(form)
+
+        self._progress = QProgressBar()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        layout.addWidget(self._progress)
+
+        self._status = QLabel("Ready to download.")
+        layout.addWidget(self._status)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self._start_btn = QPushButton("Download")
+        self._start_btn.clicked.connect(self._start_download)
+        self._close_btn = QPushButton(L.get("close", "Close"))
+        self._close_btn.clicked.connect(self._on_cancel_or_close)
+        btn_row.addWidget(self._start_btn)
+        btn_row.addWidget(self._close_btn)
+        layout.addLayout(btn_row)
+
+        self._on_catalog_changed()
+
+    def _on_catalog_changed(self) -> None:
+        item = self._catalog_combo.currentData()
+        if item is not None:
+            self._url_edit.setText(item.url)
+            self._url_edit.setReadOnly(True)
+            self._dest_edit.setText(str(self._dir / item.filename))
+        else:
+            self._url_edit.setReadOnly(False)
+            self._url_edit.clear()
+            if not self._dest_edit.text().strip():
+                self._dest_edit.setText(str(self._dir / "downloaded.iso"))
+
+    def _browse_dest(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save downloaded image",
+            self._dest_edit.text() or str(self._dir / "image.iso"),
+            "Disk images (*.iso *.img *.zip *.gz *.xz *.zst *.vhd);;All files (*.*)",
+        )
+        if path:
+            self._dest_edit.setText(path)
+
+    def _start_download(self) -> None:
+        url = self._url_edit.text().strip()
+        dest = Path(self._dest_edit.text().strip())
+        if not url.lower().startswith(("http://", "https://")):
+            QMessageBox.warning(self, "Download ISO", "Please enter a valid HTTP or HTTPS URL.")
+            return
+        if not str(dest):
+            QMessageBox.warning(self, "Download ISO", "Please specify a destination file path.")
+            return
+        self._start_btn.setEnabled(False)
+        self._close_btn.setText("Cancel")
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._status.setText("Connecting…")
+        self._thread = DownloadThread(url, dest, self)
+        self._thread.progress.connect(self._on_progress)
+        self._thread.completed.connect(self._on_completed)
+        self._thread.failed.connect(self._on_failed)
+        self._thread.start()
+
+    def _on_progress(self, downloaded: int, total: int) -> None:
+        if total > 0:
+            self._progress.setRange(0, 100)
+            pct = min(100, int(downloaded * 100 / total))
+            self._progress.setValue(pct)
+            self._status.setText(f"Downloading… {pct}% ({format_size(downloaded)} / {format_size(total)})")
+        else:
+            self._progress.setRange(0, 0)
+            self._status.setText(f"Downloading… {format_size(downloaded)}")
+
+    def _on_completed(self, saved_path: Path) -> None:
+        self.downloaded_path = saved_path
+        self._progress.setRange(0, 100)
+        self._progress.setValue(100)
+        self._status.setText(f"Downloaded: {saved_path.name}")
+        self._start_btn.setEnabled(True)
+        self._close_btn.setText("Close")
+        self.accept()
+
+    def _on_failed(self, msg: str) -> None:
+        self._progress.setRange(0, 100)
+        self._status.setText(f"Error: {msg}")
+        self._start_btn.setEnabled(True)
+        self._close_btn.setText("Close")
+
+    def _on_cancel_or_close(self) -> None:
+        if self._thread and self._thread.isRunning():
+            self._thread.cancel()
+            self._status.setText("Cancelling…")
+        else:
+            self.reject()
+
+    def closeEvent(self, event) -> None:
+        if self._thread and self._thread.isRunning():
+            self._thread.cancel()
+            self._thread.wait(2000)
+        super().closeEvent(event)
 
 
 class LogDialog(QDialog):

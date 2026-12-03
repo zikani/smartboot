@@ -44,6 +44,8 @@
   "dlg_wue_local": "Créer un compte local avec le nom d'utilisateur :",
   "dlg_wue_telemetry": "Désactiver la collecte de données (confidentialité)",
   "dlg_wue_bitlocker": "Désactiver le chiffrement automatique BitLocker",
+  "dlg_wue_region": "Utiliser les mêmes options régionales que l'utilisateur actuel",
+  "dlg_download_title": "Télécharger une image ISO",
   "dlg_settings_title": "Paramètres",
   "dlg_settings_theme": "Apparence :",
   "dlg_settings_expand": "Développer les options avancées par défaut",

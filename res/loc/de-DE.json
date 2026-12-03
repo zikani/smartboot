@@ -44,6 +44,8 @@
   "dlg_wue_local": "Lokales Konto mit Benutzernamen erstellen:",
   "dlg_wue_telemetry": "Datenerfassung deaktivieren (Datenschutzfragen überspringen)",
   "dlg_wue_bitlocker": "Automatische BitLocker-Geräteverschlüsselung deaktivieren",
+  "dlg_wue_region": "Regionale Optionen auf dieselben Werte wie beim aktuellen Benutzer setzen",
+  "dlg_download_title": "ISO-Abbild herunterladen",
   "dlg_settings_title": "Einstellungen",
   "dlg_settings_theme": "Erscheinungsbild:",
   "dlg_settings_expand": "Erweiterte Optionen standardmäßig öffnen",

@@ -5,6 +5,7 @@ Windows User Experience autounattend.xml, Windows To Go, WIM splitting, and veri
 from __future__ import annotations
 
 import hashlib
+import locale
 import os
 import shutil
 import subprocess
@@ -41,6 +42,7 @@ class WindowsCustomizeOptions:
     disable_bitlocker: bool = False
     create_local_account: bool = False
     local_username: str = ""
+    same_region: bool = False
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,7 @@ class WriteRequest:
     smartboot_mbr_bios_id: str = "0x80"
     verify_after_write: bool = False
     uefi_ntfs_helper: bool = False
+    force_zero_wipe: bool = False
 
 
 class ImageWriter:
@@ -97,6 +100,10 @@ class ImageWriter:
 
         if request.bad_block_check:
             self._run_bad_block_scan(request.device, request.bad_block_passes, progress, log, cancel)
+
+        if request.force_zero_wipe:
+            if zero_mbr_gpt_sectors(request.device, log):
+                progress(5)
 
         locks = detect_device_locks(request.device)
         if locks:
@@ -468,6 +475,58 @@ def verify_written_tree(mount_dir: Path, cancel_check: Optional[Callable[[], boo
     return count, total_bytes
 
 
+def zero_mbr_gpt_sectors(device: UsbDevice, log: Optional[Callable[[str], None]] = None) -> bool:
+    """Zero primary MBR/GPT header (first 1 MiB) and backup GPT tail sectors (last 64 KiB)."""
+    _refuse_system_disk(device)
+    target = device.device_id
+    if not os.path.exists(target):
+        if log:
+            log(f"Skipped MBR/GPT zero wipe (target unavailable: {target}).")
+        return False
+    zero_1m = b"\x00" * (1024 * 1024)
+    zero_tail = b"\x00" * (64 * 1024)
+    try:
+        fd = os.open(target, os.O_RDWR)
+        try:
+            end_pos = os.lseek(fd, 0, os.SEEK_END)
+            head_len = min(len(zero_1m), end_pos) if end_pos > 0 else len(zero_1m)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, zero_1m[:head_len])
+            if end_pos > len(zero_tail) + head_len:
+                os.lseek(fd, end_pos - len(zero_tail), os.SEEK_SET)
+                os.write(fd, zero_tail)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if log:
+            log(f"Zeroed MBR & primary/backup GPT sectors on {target}.")
+        return True
+    except OSError as exc:
+        if log:
+            log(f"MBR/GPT zero wipe skipped ({exc}).")
+        return False
+
+
+def _detect_bcp47_locale() -> str:
+    """Detect current host locale formatted as BCP-47 (e.g. 'en-US') for autounattend.xml."""
+    try:
+        lang, _enc = locale.getlocale()
+    except Exception:
+        lang = None
+    if not lang:
+        try:
+            lang = locale.getdefaultlocale()[0]  # type: ignore[deprecated]
+        except Exception:
+            lang = None
+    if not lang or lang.upper() in ("C", "POSIX"):
+        return "en-US"
+    cleaned = lang.split(".")[0].replace("_", "-")
+    parts = cleaned.split("-")
+    if len(parts) >= 2 and len(parts[0]) == 2 and len(parts[1]) == 2:
+        return f"{parts[0].lower()}-{parts[1].upper()}"
+    return "en-US"
+
+
 def build_autounattend_xml(opts: WindowsCustomizeOptions) -> str:
     """Build a SmartBoot autounattend.xml customization payload."""
     bypass_cmds = []
@@ -509,6 +568,18 @@ def build_autounattend_xml(opts: WindowsCustomizeOptions) -> str:
         )
 
     privacy = "        <ProtectYourPC>3</ProtectYourPC>\n" if opts.disable_data_collection else ""
+    region_xml = ""
+    if opts.same_region:
+        tag = _detect_bcp47_locale()
+        region_xml = (
+            '    <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" '
+            'publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">\n'
+            f"      <InputLocale>{tag}</InputLocale>\n"
+            f"      <SystemLocale>{tag}</SystemLocale>\n"
+            f"      <UILanguage>{tag}</UILanguage>\n"
+            f"      <UserLocale>{tag}</UserLocale>\n"
+            "    </component>\n"
+        )
 
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -527,7 +598,8 @@ def build_autounattend_xml(opts: WindowsCustomizeOptions) -> str:
         + "    </component>\n"
         "  </settings>\n"
         '  <settings pass="oobeSystem">\n'
-        '    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" '
+        + region_xml
+        + '    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" '
         'publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">\n'
         + local_user_xml
         + f"      <OOBE>\n{privacy}        <HideEULAPage>true</HideEULAPage>\n      </OOBE>\n"

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from imaging.downloader import download_image_file
 from imaging.iso import compute_checksums, probe_image
 from imaging.writer import ImageWriter, WriteCancelled, WriteRequest
 from usb.devices import UsbQueryError, list_usb_devices
@@ -102,3 +103,33 @@ class WriteThread(QThread):
             self.finished_with.emit(False, str(exc))
         else:
             self.finished_with.emit(True, "Finished.")
+
+
+class DownloadThread(QThread):
+    progress = pyqtSignal(object, object)
+    completed = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, url: str, dest_path: Path, parent=None) -> None:
+        super().__init__(parent)
+        self._url = url
+        self._dest_path = dest_path
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        try:
+            saved = download_image_file(
+                self._url,
+                self._dest_path,
+                progress_cb=self.progress.emit,
+                cancel_check=self._cancel.is_set,
+            )
+            self.completed.emit(saved)
+        except InterruptedError:
+            self.failed.emit("Download cancelled.")
+        except Exception as exc:
+            self.failed.emit(str(exc))
+

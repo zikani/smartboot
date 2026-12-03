@@ -41,6 +41,16 @@ def linux_mkfs_command(
 ) -> Optional[list[str]]:
     """Build safe argv list for Linux mkfs.* without invoking a shell."""
     fs = filesystem.upper()
+    if fs == "FAT":
+        tool = shutil.which("mkfs.vfat") or shutil.which("mkfs.fat")
+        if not tool:
+            return None
+        cmd = [tool, "-F", "16", "-n", label]
+        if cluster_size and cluster_size >= 512:
+            spc = max(1, min(128, cluster_size // 512))
+            cmd.extend(["-s", str(spc)])
+        cmd.append(part)
+        return cmd
     if fs in ("FAT32", "LARGE FAT32"):
         tool = shutil.which("mkfs.vfat") or shutil.which("mkfs.fat")
         if not tool:
@@ -224,6 +234,7 @@ class DiskFormatter:
             raise RuntimeError(f"parted mklabel failed: {r.stderr.strip()}")
 
         fs_parted = {
+            "FAT": "fat16",
             "FAT32": "fat32",
             "Large FAT32": "fat32",
             "NTFS": "ntfs",
@@ -423,7 +434,15 @@ def windows_diskpart_script(
     uefi_ntfs_helper: bool = False,
 ) -> tuple[str, bool]:
     """Generate a Windows diskpart script supporting persistence and UEFI:NTFS / old-BIOS helper partitions."""
-    fs_arg = {"FAT32": "fat32", "Large FAT32": "fat32", "NTFS": "ntfs", "exFAT": "exfat", "UDF": "udf"}.get(filesystem, "fat32")
+    fs_arg = {
+        "FAT": "fat",
+        "FAT32": "fat32",
+        "Large FAT32": "fat32",
+        "NTFS": "ntfs",
+        "exFAT": "exfat",
+        "UDF": "udf",
+        "ReFS": "refs",
+    }.get(filesystem, "fat32")
     quick_kw = " quick" if quick_format else ""
     unit_kw = f" unit={cluster_size}" if cluster_size else ""
     convert_cmd = "convert gpt" if scheme == "gpt" else "convert mbr"
