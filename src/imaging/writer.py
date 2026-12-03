@@ -1,7 +1,8 @@
-"""Read an image and run the bootloader step.
+"""Write a disk image to a USB device.
 
-The device itself is never opened. A later backend can replace ``_write_device``
-without changing the window or the worker.
+Strategy "raw" streams the image byte-for-byte to the device, which works for
+hybrid ISO images and pre-built .img/.dd files that already contain their own
+partition table and bootloader.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bootloader.installer import BootloaderInstaller
+from imaging.device import CHUNK_SIZE, open_device
 from imaging.iso import probe_image
 from usb.devices import UsbDevice, format_size
 
@@ -37,23 +39,35 @@ class ImageWriter:
         log(f"Opened {info.path.name} ({format_size(info.size)}).")
         log(f"Detected {info.describe()}.")
         log(f"Target {request.device.label()}.")
+        if request.device.size and info.size > request.device.size:
+            raise ValueError(
+                f"Image ({format_size(info.size)}) is larger than the "
+                f"USB drive ({format_size(request.device.size)})."
+            )
 
-        total = info.size
-        read = 0
-        last_percent = -1
-        with request.image.open("rb") as handle:
-            while True:
-                _check_cancel(cancel)
-                chunk = handle.read(1024 * 1024)
-                if not chunk:
-                    break
-                read += len(chunk)
-                percent = int(read * 90 / total)
-                if percent != last_percent:
-                    progress(percent)
-                    last_percent = percent
+        backend = open_device(request.device)
+        try:
+            backend.seek(0)
+            log("Writing image to the USB drive…")
+            written = 0
+            last_percent = -1
+            with request.image.open("rb") as source:
+                while True:
+                    _check_cancel(cancel)
+                    chunk = source.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    backend.write(chunk)
+                    written += len(chunk)
+                    percent = min(100, int(written * 100 / info.size))
+                    if percent != last_percent:
+                        progress(percent)
+                        last_percent = percent
+            backend.flush()
+        finally:
+            backend.close()
 
-        log("Image check finished. The USB drive was not modified.")
+        log("Image written. The bootloader is embedded in the image.")
         _check_cancel(cancel)
         plan = self.installer.plan(info, request.scheme)
         self.installer.apply(plan, request.device, log)

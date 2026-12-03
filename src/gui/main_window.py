@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 from pathlib import Path
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -23,6 +24,7 @@ from PyQt6.QtWidgets import (
 )
 
 from bootloader.installer import BootloaderInstaller
+from gui.elevation import is_elevated, relaunch_elevated
 from gui.worker import DeviceScanThread, WriteThread
 from imaging.writer import ImageWriter, WriteRequest
 from usb.devices import UsbDevice
@@ -65,7 +67,7 @@ QPlainTextEdit { font-family: Consolas, "Cascadia Mono", monospace; }
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, app_root: Path) -> None:
+    def __init__(self, app_root: Path, preset: dict | None = None) -> None:
         super().__init__()
         self.app_root = app_root
         self._writer = ImageWriter(BootloaderInstaller(app_root))
@@ -73,11 +75,21 @@ class MainWindow(QMainWindow):
         self._scan_thread: DeviceScanThread | None = None
         self._write_thread: WriteThread | None = None
         self._devices: list[UsbDevice] = []
+        preset = preset or {}
+        self._preset_device_id = preset.get("device")
+        self._autostart = bool(preset.get("autostart"))
 
         self.setWindowTitle("SmartBoot")
         self.setMinimumSize(720, 520)
         self.setStyleSheet(_STYLE)
         self._build()
+        if preset.get("image"):
+            self.image_edit.setText(str(preset["image"]))
+        scheme = preset.get("scheme")
+        if scheme:
+            index = self.scheme_combo.findData(scheme)
+            if index >= 0:
+                self.scheme_combo.setCurrentIndex(index)
         self.statusBar().showMessage("Ready")
         self.refresh_devices()
 
@@ -179,6 +191,15 @@ class MainWindow(QMainWindow):
             return
         for device in self._devices:
             self.device_combo.addItem(device.label(), device.device_id)
+        if self._preset_device_id:
+            for index in range(self.device_combo.count()):
+                if self.device_combo.itemData(index) == self._preset_device_id:
+                    self.device_combo.setCurrentIndex(index)
+                    break
+            self._preset_device_id = None
+        if self._autostart and self._selected_device() is not None:
+            self._autostart = False
+            QTimer.singleShot(0, self.start)
         self.statusBar().showMessage(f"{len(self._devices)} USB drive(s) found")
 
     def _show_scan_error(self, message: str) -> None:
@@ -200,12 +221,31 @@ class MainWindow(QMainWindow):
         if device is None:
             self._warn("Choose a USB drive.")
             return
+        if sys.platform == "win32" and not is_elevated():
+            answer = QMessageBox.question(
+                self,
+                "Administrator rights needed",
+                "Writing to a USB drive requires administrator rights.\n\n"
+                "Restart SmartBoot as administrator and continue?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            args = [
+                "--image", str(image),
+                "--device", device.device_id,
+                "--scheme", str(self.scheme_combo.currentData()),
+                "--autostart",
+            ]
+            if relaunch_elevated(args):
+                self.close()
+            else:
+                self._warn("Could not restart SmartBoot as administrator.")
+            return
         answer = QMessageBox.question(
             self,
             "Erase USB drive",
-            f"{device.label()} will be the target when writing is enabled.\n\n"
-            "This boilerplate only rehearses the steps and does not write to the drive.\n\n"
-            "Continue?",
+            f"{device.label()} will be completely erased and the image will be "
+            "written to it.\n\nThis cannot be undone. Continue?",
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
@@ -267,10 +307,10 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
-def run(app_root: Path) -> int:
+def run(app_root: Path, preset: dict | None = None) -> int:
     app = QApplication([])
     app.setApplicationName("SmartBoot")
     app.setStyle("Fusion")
-    window = MainWindow(app_root)
+    window = MainWindow(app_root, preset)
     window.show()
     return app.exec()

@@ -1,8 +1,9 @@
 """Choose bootloader resources from the image and the partition scheme.
 
-The resource folders under ``res/`` are where MBR, syslinux, and UEFI
-files belong. This boilerplate records the choice and does not copy them
-onto a device.
+The resource folders under ``res/`` group bootloader assets by type
+(``mbr``, ``uefi``, ``syslinux``, ``grub``, ``grub2``, ``freedos``, …).
+Raw image writes rely on the bootloader embedded in the image itself;
+these folders are used by the file-based install strategies.
 """
 
 from __future__ import annotations
@@ -49,7 +50,8 @@ class BootloaderInstaller:
                 log(f"Bootloader source ready: {resource.name}")
             else:
                 log(f"Bootloader source missing: {resource}")
-        log(f"Bootloader install on {device.device_id} was skipped in this boilerplate.")
+        log(f"Bootloader for {device.device_id} comes from the written image; "
+            "no extra bootloader files were installed.")
 
 
 def _choose_scheme(info: ImageInfo, scheme: str) -> str:

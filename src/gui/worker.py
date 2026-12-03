@@ -28,8 +28,8 @@ class WriteThread(QThread):
     message = pyqtSignal(str)
     finished_with = pyqtSignal(bool, str)
 
-    def __init__(self, writer: ImageWriter, request: WriteRequest, cancel: threading.Event) -> None:
-        super().__init__()
+    def __init__(self, writer: ImageWriter, request: WriteRequest, cancel: threading.Event, parent=None) -> None:
+        super().__init__(parent)
         self._writer = writer
         self._request = request
         self._cancel = cancel
@@ -47,4 +47,4 @@ class WriteThread(QThread):
         except Exception as exc:
             self.finished_with.emit(False, str(exc))
         else:
-            self.finished_with.emit(True, "Finished. No data was written to the USB drive.")
+            self.finished_with.emit(True, "Finished.")
