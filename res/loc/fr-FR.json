@@ -1,0 +1,18 @@
+{
+  "name": "Français (fr-FR)",
+  "drive_properties": "Propriétés du périphérique",
+  "device": "Périphérique",
+  "boot_selection": "Type de démarrage",
+  "select": "SÉLECTION",
+  "partition_scheme": "Schéma de partition",
+  "target_system": "Système de destination",
+  "format_options": "Options de formatage",
+  "volume_label": "Nom du volume",
+  "file_system": "Système de fichiers",
+  "cluster_size": "Taille d'unité d'allocation",
+  "status": "Statut",
+  "ready": "PRÊT",
+  "start": "DÉMARRER",
+  "close": "FERMER",
+  "cancel": "ANNULER"
+}

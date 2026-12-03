@@ -1,10 +1,12 @@
-"""Crisp SVG icon renderer for Rufus-style SmartBoot UI buttons."""
+"""Crisp SVG icon renderer for SmartBoot UI buttons."""
 
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, QByteArray
 from PyQt6.QtGui import QIcon, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
+
+from resources import load_text_resource
 
 
 def _make_svg_icon(svg: str, size: int = 24) -> QIcon:
@@ -18,15 +20,16 @@ def _make_svg_icon(svg: str, size: int = 24) -> QIcon:
 
 
 def get_icon(name: str, size: int = 20, color: str = "#334155") -> QIcon:
-    svgs = {
-        "app_logo": """
+    app_logo_fallback = """
         <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
           <rect x="14" y="18" width="36" height="38" rx="6" fill="#1d4ed8"/>
           <rect x="21" y="6" width="22" height="14" rx="2" fill="#94a3b8"/>
           <rect x="25" y="10" width="5" height="5" fill="#1e293b"/>
           <rect x="34" y="10" width="5" height="5" fill="#1e293b"/>
           <path d="M34 25 L24 39 H32 L30 50 L41 35 H33 Z" fill="#facc15"/>
-        </svg>""",
+        </svg>"""
+    svgs = {
+        "app_logo": load_text_resource("icons", "smartboot.svg", app_logo_fallback),
         "save": f"""
         <svg viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">
           <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>

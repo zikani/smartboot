@@ -1,0 +1,18 @@
+{
+  "name": "English (en-US)",
+  "drive_properties": "Drive Properties",
+  "device": "Device",
+  "boot_selection": "Boot selection",
+  "select": "SELECT",
+  "partition_scheme": "Partition scheme",
+  "target_system": "Target system",
+  "format_options": "Format Options",
+  "volume_label": "Volume label",
+  "file_system": "File system",
+  "cluster_size": "Cluster size",
+  "status": "Status",
+  "ready": "READY",
+  "start": "START",
+  "close": "CLOSE",
+  "cancel": "CANCEL"
+}

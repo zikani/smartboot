@@ -1,4 +1,4 @@
-"""Streaming decompression support (Rufus 'bled' equivalent) for .gz, .xz, .bz2, .zip images."""
+"""Streaming decompression support for SmartBoot (.gz, .xz, .bz2, .zip disk images)."""
 
 from __future__ import annotations
 

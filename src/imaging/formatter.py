@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from resources import load_bytes_resource
 from usb.devices import UsbDevice
 
 _SAFE_LINUX_DEV_RE = re.compile(r"^/dev/(sd[a-z]+|nvme\d+n\d+|mmcblk\d+|vd[a-z]+)$")
@@ -74,7 +75,7 @@ def linux_mkfs_command(
 
 
 def build_minimal_ico() -> bytes:
-    """Build a valid 16x16 32-bit RGBA Windows .ico icon matching Rufus extended label files."""
+    """Build a valid 16x16 32-bit RGBA Windows .ico icon for SmartBoot extended label files."""
     w, h = 16, 16
     header = struct.pack("<HHH", 0, 1, 1)
     bmp_header = struct.pack("<IIIHHIIIIII", 40, w, h * 2, 1, 32, 0, w * h * 4, 0, 0, 0, 0)
@@ -91,7 +92,7 @@ def build_minimal_ico() -> bytes:
 
 
 def write_extended_label_files(mount_dir: Path, label: str) -> None:
-    """Create Rufus-compatible autorun.inf and SmartBoot.ico at volume root."""
+    """Create SmartBoot autorun.inf and SmartBoot.ico at the target volume root."""
     if not mount_dir.is_dir():
         return
     try:
@@ -99,7 +100,8 @@ def write_extended_label_files(mount_dir: Path, label: str) -> None:
             f"[Autorun]\r\nLabel={label}\r\nIcon=SmartBoot.ico\r\n",
             encoding="utf-8",
         )
-        (mount_dir / "SmartBoot.ico").write_bytes(build_minimal_ico())
+        ico_bytes = load_bytes_resource("icons", "smartboot.ico") or build_minimal_ico()
+        (mount_dir / "SmartBoot.ico").write_bytes(ico_bytes)
     except OSError:
         pass
 

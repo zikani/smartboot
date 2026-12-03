@@ -1,4 +1,4 @@
-"""Rufus-matched MainWindow for SmartBoot (PyQt6)."""
+"""MainWindow for SmartBoot (PyQt6)."""
 
 from __future__ import annotations
 
@@ -51,6 +51,7 @@ from gui.settings import AppSettings, SettingsStore
 from gui.worker import DeviceScanThread, IsoProbeThread, WriteThread
 from imaging.iso import ImageInfo
 from imaging.writer import ImageWriter, WindowsCustomizeOptions, WriteRequest
+from resources import list_locales, load_locale
 from usb.devices import UsbDevice, format_size
 
 
@@ -324,7 +325,7 @@ _FILESYSTEMS = [
 
 
 class MainWindow(QMainWindow):
-    """Rufus-matched SmartBoot main window."""
+    """SmartBoot PyQt6 main window."""
 
     def __init__(self, app_root: Path, preset: dict | None = None) -> None:
         super().__init__()
@@ -395,7 +396,7 @@ class MainWindow(QMainWindow):
                 self._load_image(p)
 
     # ------------------------------------------------------------------
-    # UI Construction (Rufus 1:1 Structure)
+    # UI Construction
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
@@ -408,10 +409,12 @@ class MainWindow(QMainWindow):
         outer.setSpacing(6)
 
         # ==================== DRIVE PROPERTIES ====================
-        outer.addWidget(self._section_label("Drive Properties"))
+        self._hdr_drive = self._section_label("Drive Properties")
+        outer.addWidget(self._hdr_drive)
 
         # Device
-        outer.addWidget(QLabel("Device"))
+        self._lbl_device = QLabel("Device")
+        outer.addWidget(self._lbl_device)
         dev_row = QHBoxLayout()
         dev_row.setSpacing(4)
         self.device_combo = QComboBox()
@@ -434,7 +437,8 @@ class MainWindow(QMainWindow):
         outer.addLayout(dev_row)
 
         # Boot selection + SELECT split button + # Checksums button
-        outer.addWidget(QLabel("Boot selection"))
+        self._lbl_boot = QLabel("Boot selection")
+        outer.addWidget(self._lbl_boot)
         boot_row = QHBoxLayout()
         boot_row.setSpacing(4)
         self.boot_combo = QComboBox()
@@ -447,7 +451,7 @@ class MainWindow(QMainWindow):
         self.boot_combo.addItem("Non bootable", "non_bootable")
         self.boot_combo.currentIndexChanged.connect(self._on_boot_selection_changed)
 
-        # Split SELECT button matching Rufus
+        # Split SELECT button with history/checksum dropdown
         select_group = QHBoxLayout()
         select_group.setSpacing(0)
         self.select_button = QPushButton("SELECT")
@@ -513,8 +517,10 @@ class MainWindow(QMainWindow):
         pt_grid = QGridLayout()
         pt_grid.setHorizontalSpacing(10)
         pt_grid.setVerticalSpacing(3)
-        pt_grid.addWidget(QLabel("Partition scheme"), 0, 0)
-        pt_grid.addWidget(QLabel("Target system"), 0, 1)
+        self._lbl_scheme = QLabel("Partition scheme")
+        self._lbl_target = QLabel("Target system")
+        pt_grid.addWidget(self._lbl_scheme, 0, 0)
+        pt_grid.addWidget(self._lbl_target, 0, 1)
 
         self.scheme_combo = QComboBox()
         self.scheme_combo.addItem("MBR", "mbr")
@@ -551,14 +557,14 @@ class MainWindow(QMainWindow):
         self.chk_old_bios = QCheckBox("Add fixes for old BIOSes (extra partition, align, etc.)")
 
         mbr_row = QHBoxLayout()
-        self.chk_rufus_mbr = QCheckBox("Use Rufus MBR with BIOS ID")
-        self.chk_rufus_mbr.setChecked(True)
+        self.chk_smartboot_mbr = QCheckBox("Use SmartBoot MBR with BIOS ID")
+        self.chk_smartboot_mbr.setChecked(True)
         self.bios_id_combo = QComboBox()
         self.bios_id_combo.addItem("0x80 (Default)", "0x80")
         self.bios_id_combo.addItem("0x81 (2nd HDD)", "0x81")
         self.bios_id_combo.addItem("0x82 (3rd HDD)", "0x82")
-        self.chk_rufus_mbr.toggled.connect(self.bios_id_combo.setEnabled)
-        mbr_row.addWidget(self.chk_rufus_mbr)
+        self.chk_smartboot_mbr.toggled.connect(self.bios_id_combo.setEnabled)
+        mbr_row.addWidget(self.chk_smartboot_mbr)
         mbr_row.addWidget(self.bios_id_combo, 1)
 
         ad_lay.addWidget(self.chk_usb_hdd)
@@ -570,9 +576,11 @@ class MainWindow(QMainWindow):
         outer.addWidget(self._hline())
 
         # ==================== FORMAT OPTIONS ====================
-        outer.addWidget(self._section_label("Format Options"))
+        self._hdr_format = self._section_label("Format Options")
+        outer.addWidget(self._hdr_format)
 
-        outer.addWidget(QLabel("Volume label"))
+        self._lbl_label = QLabel("Volume label")
+        outer.addWidget(self._lbl_label)
         self.volume_label_edit = QLineEdit("SMARTBOOT")
         self.volume_label_edit.setMaxLength(32)
         outer.addWidget(self.volume_label_edit)
@@ -580,8 +588,10 @@ class MainWindow(QMainWindow):
         fs_grid = QGridLayout()
         fs_grid.setHorizontalSpacing(10)
         fs_grid.setVerticalSpacing(3)
-        fs_grid.addWidget(QLabel("File system"), 0, 0)
-        fs_grid.addWidget(QLabel("Cluster size"), 0, 1)
+        self._lbl_fs = QLabel("File system")
+        self._lbl_cluster = QLabel("Cluster size")
+        fs_grid.addWidget(self._lbl_fs, 0, 0)
+        fs_grid.addWidget(self._lbl_cluster, 0, 1)
 
         self.fs_combo = QComboBox()
         for label, val in _FILESYSTEMS:
@@ -636,7 +646,8 @@ class MainWindow(QMainWindow):
         outer.addWidget(self._hline())
 
         # ==================== STATUS ====================
-        outer.addWidget(self._section_label("Status"))
+        self._hdr_status = self._section_label("Status")
+        outer.addWidget(self._hdr_status)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -948,7 +959,7 @@ class MainWindow(QMainWindow):
         self._image_info = info
         self._append_log(f"Probed {info.path.name}: {info.describe()} | Label: {info.volume_label}")
 
-        # Auto-select scheme, target, and FS matching Rufus heuristics
+        # Auto-select scheme, target, and FS using SmartBoot heuristics
         if info.has_efi and not info.has_eltorito:
             self.scheme_combo.setCurrentIndex(self.scheme_combo.findData("gpt"))
         elif info.looks_like_windows and info.has_efi:
@@ -1068,8 +1079,8 @@ class MainWindow(QMainWindow):
             windows_customize=win_custom,
             persistent_size_mb=int(self.persist_spin.value()) * 1024 if self.persist_container.isVisible() else 0,
             fix_old_bios=self.chk_old_bios.isChecked(),
-            use_rufus_mbr=self.chk_rufus_mbr.isChecked(),
-            rufus_mbr_bios_id=str(self.bios_id_combo.currentData() or "0x80"),
+            use_smartboot_mbr=self.chk_smartboot_mbr.isChecked(),
+            smartboot_mbr_bios_id=str(self.bios_id_combo.currentData() or "0x80"),
             verify_after_write=self.chk_verify.isChecked(),
             uefi_ntfs_helper=(str(self.fs_combo.currentData()) == "NTFS" and str(self.scheme_combo.currentData()) == "gpt"),
         )
@@ -1110,12 +1121,8 @@ class MainWindow(QMainWindow):
 
     def _show_language_menu(self) -> None:
         menu = QMenu(self)
-        langs = ["English (en-US)", "English (en-GB)", "Deutsch (de-DE)", "Français (fr-FR)", "Español (es-ES)"]
-        loc_dir = self.app_root / "res" / "loc"
-        if loc_dir.is_dir():
-            for p in sorted(loc_dir.glob("*.loc")):
-                if p.stem not in langs:
-                    langs.append(p.stem)
+        discovered = list(list_locales(self.app_root).keys())
+        langs = discovered or ["English (en-US)", "Deutsch (de-DE)", "Français (fr-FR)", "Español (es-ES)"]
         for lang in langs:
             act = QAction(lang, self)
             act.setCheckable(True)
@@ -1126,6 +1133,23 @@ class MainWindow(QMainWindow):
 
     def _set_language(self, lang: str) -> None:
         self._language = lang
+        loc = load_locale(lang, self.app_root)
+        if loc:
+            self._hdr_drive.setText(loc.get("drive_properties", "Drive Properties"))
+            self._lbl_device.setText(loc.get("device", "Device"))
+            self._lbl_boot.setText(loc.get("boot_selection", "Boot selection"))
+            self.select_button.setText(loc.get("select", "SELECT"))
+            self._lbl_scheme.setText(loc.get("partition_scheme", "Partition scheme"))
+            self._lbl_target.setText(loc.get("target_system", "Target system"))
+            self._hdr_format.setText(loc.get("format_options", "Format Options"))
+            self._lbl_label.setText(loc.get("volume_label", "Volume label"))
+            self._lbl_fs.setText(loc.get("file_system", "File system"))
+            self._lbl_cluster.setText(loc.get("cluster_size", "Cluster size"))
+            self._hdr_status.setText(loc.get("status", "Status"))
+            self.start_button.setText(loc.get("start", "START"))
+            if not self._write_running():
+                self.close_button.setText(loc.get("close", "CLOSE"))
+                self._set_status(loc.get("ready", "READY"))
         self._append_log(f"Application locale set to: {lang}")
 
     def _open_settings(self) -> None:
@@ -1220,8 +1244,8 @@ class MainWindow(QMainWindow):
         self.chk_extended_label.setChecked(self._settings.extended_label_icon)
         self.chk_verify.setChecked(self._settings.verify_after_write)
         self.chk_old_bios.setChecked(self._settings.fix_old_bios)
-        self.chk_rufus_mbr.setChecked(self._settings.use_rufus_mbr)
-        idx = self.bios_id_combo.findData(self._settings.rufus_mbr_bios_id)
+        self.chk_smartboot_mbr.setChecked(self._settings.use_smartboot_mbr)
+        idx = self.bios_id_combo.findData(self._settings.smartboot_mbr_bios_id)
         if idx >= 0:
             self.bios_id_combo.setCurrentIndex(idx)
         if self._expand_advanced_default:
@@ -1236,8 +1260,8 @@ class MainWindow(QMainWindow):
         self._settings.extended_label_icon = self.chk_extended_label.isChecked()
         self._settings.verify_after_write = self.chk_verify.isChecked()
         self._settings.fix_old_bios = self.chk_old_bios.isChecked()
-        self._settings.use_rufus_mbr = self.chk_rufus_mbr.isChecked()
-        self._settings.rufus_mbr_bios_id = str(self.bios_id_combo.currentData() or "0x80")
+        self._settings.use_smartboot_mbr = self.chk_smartboot_mbr.isChecked()
+        self._settings.smartboot_mbr_bios_id = str(self.bios_id_combo.currentData() or "0x80")
         self._settings.language = self._language
         self._settings.recent_images = [str(p) for p in self._recent_images[:10]]
         self._settings_store.save(self._settings)

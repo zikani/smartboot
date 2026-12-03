@@ -1,4 +1,4 @@
-"""Unit tests for Rufus-aligned SmartBoot backend & PyQt6 GUI features."""
+"""Unit tests for SmartBoot backend and PyQt6 GUI features."""
 
 from __future__ import annotations
 
@@ -41,7 +41,6 @@ def _make_minimal_iso(path: Path, label: str = "SMARTBOOT_ISO", win: bool = Fals
     buf[pvd + 1 : pvd + 6] = b"CD001"
     buf[pvd + 6] = 1
     buf[pvd + 40 : pvd + 72] = label.encode("ascii").ljust(32, b" ")[:32]
-    # Root directory record at PVD+156 (size 34) -> LBA 18, size 2048
     struct.pack_into("<I", buf, pvd + 158, 18)
     struct.pack_into("<I", buf, pvd + 166, sector)
 
@@ -63,7 +62,7 @@ def _make_minimal_iso(path: Path, label: str = "SMARTBOOT_ISO", win: bool = Fals
     buf[rd] = rec_len
     struct.pack_into("<I", buf, rd + 2, 19)
     struct.pack_into("<I", buf, rd + 10, len(file_data))
-    buf[rd + 25] = 0x00  # file
+    buf[rd + 25] = 0x00
     buf[rd + 32] = len(name_bytes)
     buf[rd + 33 : rd + 33 + len(name_bytes)] = name_bytes
 
@@ -75,7 +74,7 @@ def _make_minimal_iso(path: Path, label: str = "SMARTBOOT_ISO", win: bool = Fals
     path.write_bytes(bytes(buf))
 
 
-class TestRufusFeatures(unittest.TestCase):
+class TestSmartBootFeatures(unittest.TestCase):
     def test_iso_probe_and_python_extraction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             iso = Path(tmp) / "ubuntu-live.iso"
@@ -112,7 +111,7 @@ class TestRufusFeatures(unittest.TestCase):
     def test_checksums_all_algorithms(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "sample.img"
-            p.write_bytes(b"smartboot-rufus-check" * 256)
+            p.write_bytes(b"smartboot-digest-check" * 256)
             res = compute_checksums(p)
             self.assertEqual(len(res.md5), 32)
             self.assertEqual(len(res.sha1), 40)
@@ -178,7 +177,13 @@ class TestRufusFeatures(unittest.TestCase):
             self.assertTrue(validate_pe_efi_binary(efi))
 
             inst = BootloaderInstaller(ROOT)
-            inst.install(UsbDevice("/dev/sdb", "Test", 8 * 1024**3), Path(tmp), "freedos", "mbr", use_rufus_mbr=False)
+            inst.install(
+                UsbDevice("/dev/sdb", "Test", 8 * 1024**3),
+                Path(tmp),
+                "freedos",
+                "mbr",
+                use_smartboot_mbr=False,
+            )
             self.assertTrue((Path(tmp) / "AUTOEXEC.BAT").is_file())
             self.assertTrue((Path(tmp) / "FDCONFIG.SYS").is_file())
 
@@ -196,15 +201,20 @@ class TestRufusFeatures(unittest.TestCase):
     def test_settings_store_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = SettingsStore(Path(tmp) / "settings.json")
-            s = AppSettings(dark_mode=True, list_usb_hdd=True, verify_after_write=True, rufus_mbr_bios_id="0x81")
+            s = AppSettings(
+                dark_mode=True,
+                list_usb_hdd=True,
+                verify_after_write=True,
+                smartboot_mbr_bios_id="0x81",
+            )
             store.save(s)
             loaded = store.load()
             self.assertTrue(loaded.dark_mode)
             self.assertTrue(loaded.list_usb_hdd)
             self.assertTrue(loaded.verify_after_write)
-            self.assertEqual(loaded.rufus_mbr_bios_id, "0x81")
+            self.assertEqual(loaded.smartboot_mbr_bios_id, "0x81")
 
-    def test_gui_mainwindow_rufus_controls(self) -> None:
+    def test_gui_mainwindow_controls(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PyQt6.QtWidgets import QApplication
         from gui.main_window import MainWindow
@@ -218,7 +228,32 @@ class TestRufusFeatures(unittest.TestCase):
         self.assertFalse(w.adv_drive_panel.isHidden())
         self.assertFalse(w.adv_format_panel.isHidden())
         self.assertFalse(w.chk_verify.isHidden())
+        w._set_language("Deutsch (de-DE)")
+        self.assertEqual(w.start_button.text(), "START")
+        self.assertEqual(w.close_button.text(), "SCHLIESSEN")
         w.close()
+
+    def test_res_assets_and_localization(self) -> None:
+        from resources import list_locales, load_bytes_resource, load_locale, load_text_resource
+
+        for subdir in (
+            "mbr", "uefi", "syslinux", "grub", "grub2", "freedos",
+            "hogger", "icons", "loc", "md5", "scripts", "setup",
+        ):
+            self.assertTrue((ROOT / "res" / subdir).is_dir(), f"Missing res/{subdir}")
+
+        self.assertEqual(len(load_bytes_resource("mbr", "mbr.bin")), 440)
+        self.assertIn("SMARTBOOT_MBR", load_bytes_resource("mbr", "mbr.bin").decode("latin-1"))
+        self.assertIn("<svg", load_text_resource("icons", "smartboot.svg"))
+        self.assertTrue(load_bytes_resource("icons", "smartboot.ico").startswith(b"\x00\x00\x01\x00"))
+        self.assertIn("Syslinux", load_text_resource("syslinux", "syslinux.cfg"))
+        self.assertIn("GRUB", load_text_resource("grub2", "grub.cfg"))
+
+        locales = list_locales(ROOT)
+        self.assertIn("English (en-US)", locales)
+        self.assertIn("Deutsch (de-DE)", locales)
+        fr = load_locale("Français (fr-FR)", ROOT)
+        self.assertEqual(fr.get("close"), "FERMER")
 
 
 if __name__ == "__main__":

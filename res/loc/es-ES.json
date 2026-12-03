@@ -1,0 +1,18 @@
+{
+  "name": "Español (es-ES)",
+  "drive_properties": "Propiedades de la unidad",
+  "device": "Dispositivo",
+  "boot_selection": "Elección de arranque",
+  "select": "SELECCIONAR",
+  "partition_scheme": "Esquema de partición",
+  "target_system": "Sistema destino",
+  "format_options": "Opciones de formateo",
+  "volume_label": "Etiqueta de volumen",
+  "file_system": "Sistema de archivos",
+  "cluster_size": "Tamaño de clúster",
+  "status": "Estado",
+  "ready": "LISTO",
+  "start": "EMPEZAR",
+  "close": "CERRAR",
+  "cancel": "CANCELAR"
+}

@@ -1,0 +1,4 @@
+@ECHO OFF
+PROMPT $P$G
+SET PATH=.;A:\
+ECHO SmartBoot FreeDOS Ready.

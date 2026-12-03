@@ -1,0 +1,4 @@
+{
+  "algorithms": ["md5", "sha1", "sha256", "sha512"],
+  "description": "SmartBoot single-pass streaming checksum verification registry."
+}

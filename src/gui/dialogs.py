@@ -1,9 +1,9 @@
-"""Rufus-matched supporting dialogs for SmartBoot:
+"""Supporting dialogs for SmartBoot:
 - ChecksumDialog (MD5, SHA1, SHA256, SHA512 + expected hash verification)
 - WriteModeDialog (ISOHybrid prompt: ISO Image mode vs DD Image mode)
 - WindowsExperienceDialog (Windows 11/10 autounattend customizations)
 - LogDialog (Separate live log window with Save, Copy, Clear)
-- SettingsDialog (Theme, update policy, advanced panels behavior)
+- SettingsDialog (Theme and advanced panels behavior)
 - AboutDialog
 """
 
@@ -42,7 +42,7 @@ from imaging.writer import WindowsCustomizeOptions
 
 
 class ChecksumDialog(QDialog):
-    """Rufus-style Checksums window computing MD5, SHA1, SHA256, and SHA512."""
+    """SmartBoot Checksums window computing MD5, SHA1, SHA256, and SHA512."""
 
     def __init__(self, image_path: Path, parent=None) -> None:
         super().__init__(parent)
@@ -159,7 +159,7 @@ class ChecksumDialog(QDialog):
 
 
 class WriteModeDialog(QDialog):
-    """Rufus ISOHybrid prompt: ISO Image mode vs DD Image mode."""
+    """ISOHybrid prompt: ISO Image mode vs DD Image mode."""
 
     def __init__(self, iso_name: str, parent=None) -> None:
         super().__init__(parent)
@@ -196,7 +196,7 @@ class WriteModeDialog(QDialog):
 
 
 class WindowsExperienceDialog(QDialog):
-    """Rufus Windows User Experience (WUE) customization dialog."""
+    """SmartBoot Windows User Experience (WUE) customization dialog."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -258,7 +258,7 @@ class WindowsExperienceDialog(QDialog):
 
 
 class LogDialog(QDialog):
-    """Dedicated Rufus-style Live Log window (Save, Copy, Clear, Close)."""
+    """Dedicated SmartBoot Live Log window (Save, Copy, Clear, Close)."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -305,7 +305,7 @@ class LogDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """Rufus-style Application Settings dialog."""
+    """SmartBoot Application Settings dialog."""
 
     def __init__(self, dark_mode: bool, expand_advanced: bool, parent=None) -> None:
         super().__init__(parent)
@@ -316,7 +316,7 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
 
         self.theme_combo = QComboBox()
-        self.theme_combo.addItem("Rufus Classic (Light)", False)
+        self.theme_combo.addItem("SmartBoot Classic (Light)", False)
         self.theme_combo.addItem("Dark Mode", True)
         self.theme_combo.setCurrentIndex(1 if dark_mode else 0)
         form.addRow("Appearance:", self.theme_combo)
@@ -335,7 +335,7 @@ class SettingsDialog(QDialog):
 
 
 class AboutDialog(QDialog):
-    """Rufus-style About SmartBoot dialog."""
+    """About SmartBoot dialog."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -348,7 +348,7 @@ class AboutDialog(QDialog):
         icon_lbl.setPixmap(get_icon("app_logo", 48).pixmap(48, 48))
         info_lbl = QLabel(
             "<b>SmartBoot</b><br>"
-            "Rufus-inspired Bootable USB Creator<br><br>"
+            "Cross-Platform Bootable USB Creator<br><br>"
             f"<small>Platform: {platform.system()} ({platform.machine()})<br>"
             f"Python {sys.version.split()[0]} · PyQt6</small>"
         )

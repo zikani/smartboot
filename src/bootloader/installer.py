@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from imaging.iso import ImageInfo
+from resources import load_text_resource
 from usb.devices import UsbDevice
 
 
@@ -38,7 +39,7 @@ def validate_pe_efi_binary(path: Path) -> bool:
 
 
 def build_mbr_boot_code(bios_drive_id: int = 0x80) -> bytes:
-    """Build a 440-byte LBA-aware x86 MBR bootstrap with Rufus BIOS ID byte."""
+    """Build a 440-byte LBA-aware x86 MBR bootstrap with SmartBoot BIOS ID byte."""
     drive = max(0x80, min(0xFF, bios_drive_id))
     stub = bytearray(440)
     # Minimal real-mode x86 prelude: cli; xor ax, ax; mov dl, <bios_drive_id>; int 0x13/halt
@@ -98,8 +99,8 @@ class BootloaderInstaller:
         mount_dir: Path,
         boot_selection: str,
         scheme: str,
-        use_rufus_mbr: bool = True,
-        rufus_mbr_bios_id: str = "0x80",
+        use_smartboot_mbr: bool = True,
+        smartboot_mbr_bios_id: str = "0x80",
         log: Optional[Callable[[str], None]] = None,
     ) -> None:
         """Install bootloader artifacts on formatted volume and/or MBR."""
@@ -132,8 +133,8 @@ class BootloaderInstaller:
                 log("No EFI binary found in ISO root; relying on ISO hybrid/default boot layout.")
 
         # Write 440-byte MBR bootstrap on Linux/POSIX if requested and MBR scheme
-        if use_rufus_mbr and scheme != "gpt" and sys.platform.startswith("linux"):
-            self._write_mbr_bootstrap(device, rufus_mbr_bios_id, log)
+        if use_smartboot_mbr and scheme != "gpt" and sys.platform.startswith("linux"):
+            self._write_mbr_bootstrap(device, smartboot_mbr_bios_id, log)
 
     def _write_mbr_bootstrap(
         self,
@@ -161,7 +162,7 @@ class BootloaderInstaller:
             finally:
                 os.close(fd)
             if log:
-                log(f"Installed 440-byte Rufus MBR bootstrap (BIOS ID {bios_id_str}).")
+                log(f"Installed 440-byte SmartBoot MBR bootstrap (BIOS ID {bios_id_str}).")
         except OSError as exc:
             if log:
                 log(f"Skipped MBR bootstrap write ({exc}).")
@@ -175,8 +176,21 @@ class BootloaderInstaller:
                     if src.is_file():
                         shutil.copy2(src, mount_dir / fname.upper())
                         copied = True
-        (mount_dir / "FDCONFIG.SYS").write_text("FILES=40\r\nBUFFERS=20\r\nLASTDRIVE=Z\r\n", encoding="utf-8")
-        (mount_dir / "AUTOEXEC.BAT").write_text("@ECHO OFF\r\nPROMPT $P$G\r\nECHO SmartBoot FreeDOS Ready.\r\n", encoding="utf-8")
+        app_root = self.res.parent
+        fdcfg = load_text_resource(
+            "freedos",
+            "FDCONFIG.SYS",
+            "FILES=40\r\nBUFFERS=20\r\nLASTDRIVE=Z\r\n",
+            app_root,
+        )
+        autoexec = load_text_resource(
+            "freedos",
+            "AUTOEXEC.BAT",
+            "@ECHO OFF\r\nPROMPT $P$G\r\nECHO SmartBoot FreeDOS Ready.\r\n",
+            app_root,
+        )
+        (mount_dir / "FDCONFIG.SYS").write_text(fdcfg, encoding="utf-8")
+        (mount_dir / "AUTOEXEC.BAT").write_text(autoexec, encoding="utf-8")
         if log:
             src_note = "system/res FreeDOS binaries + " if copied else ""
             log(f"Configured FreeDOS ({src_note}FDCONFIG.SYS, AUTOEXEC.BAT).")
@@ -196,10 +210,13 @@ class BootloaderInstaller:
                     shutil.copy2(mod, sys_dir / mod.name)
         cfg = sys_dir / "syslinux.cfg"
         if not cfg.exists():
-            cfg.write_text(
+            default_cfg = load_text_resource(
+                "syslinux",
+                "syslinux.cfg",
                 "DEFAULT smartboot\nTIMEOUT 50\nPROMPT 1\n\nLABEL smartboot\n  MENU LABEL Boot SmartBoot\n  LOCALBOOT 0\n",
-                encoding="utf-8",
+                self.res.parent,
             )
+            cfg.write_text(default_cfg, encoding="utf-8")
         tool = shutil.which("syslinux")
         sep = "p" if device.device_id[-1].isdigit() else ""
         part1 = f"{device.device_id}{sep}1"
@@ -228,10 +245,13 @@ class BootloaderInstaller:
             subprocess.run(cmd, capture_output=True, timeout=60)
         cfg = grub_dir / "grub.cfg"
         if not cfg.exists():
-            cfg.write_text(
+            default_cfg = load_text_resource(
+                "grub2",
+                "grub.cfg",
                 'set timeout=5\nset default=0\n\nmenuentry "SmartBoot GRUB 2.06 Shell" {\n  echo "GRUB2 ready."\n}\n',
-                encoding="utf-8",
+                self.res.parent,
             )
+            cfg.write_text(default_cfg, encoding="utf-8")
         if log:
             log("Configured GRUB 2.06 bootloader (/boot/grub/grub.cfg).")
 

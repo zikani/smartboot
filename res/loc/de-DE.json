@@ -1,0 +1,18 @@
+{
+  "name": "Deutsch (de-DE)",
+  "drive_properties": "Laufwerkseigenschaften",
+  "device": "Laufwerk",
+  "boot_selection": "Startart",
+  "select": "AUSWAHL",
+  "partition_scheme": "Partitionsschema",
+  "target_system": "Zielsystem",
+  "format_options": "Formatierungsoptionen",
+  "volume_label": "Laufwerksbezeichnung",
+  "file_system": "Dateisystem",
+  "cluster_size": "Größe der Zuordnungseinheit",
+  "status": "Status",
+  "ready": "BEREIT",
+  "start": "START",
+  "close": "SCHLIESSEN",
+  "cancel": "ABBRECHEN"
+}

@@ -1,4 +1,4 @@
-"""Persistent JSON settings store for SmartBoot UI and Rufus advanced preferences."""
+"""Persistent JSON settings store for SmartBoot UI and advanced preferences."""
 
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ class AppSettings:
     extended_label_icon: bool = True
     verify_after_write: bool = False
     fix_old_bios: bool = False
-    use_rufus_mbr: bool = True
-    rufus_mbr_bios_id: str = "0x80"
+    use_smartboot_mbr: bool = True
+    smartboot_mbr_bios_id: str = "0x80"
     language: str = "English (en-US)"
     last_iso_dir: str = ""
     recent_images: List[str] = field(default_factory=list)

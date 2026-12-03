@@ -1,0 +1,6 @@
+timeout 5
+default 0
+
+title SmartBoot Legacy GRUB
+root (hd0,0)
+chainloader +1

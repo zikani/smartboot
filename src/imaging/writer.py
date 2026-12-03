@@ -31,7 +31,7 @@ class WriteCancelled(Exception):
 
 @dataclass(frozen=True)
 class WindowsCustomizeOptions:
-    """Rufus Windows User Experience (WUE) customization flags."""
+    """SmartBoot Windows User Experience (WUE) customization flags."""
 
     enabled: bool = False
     bypass_tpm_ram_secureboot: bool = False
@@ -61,8 +61,8 @@ class WriteRequest:
     windows_customize: WindowsCustomizeOptions = field(default_factory=WindowsCustomizeOptions)
     persistent_size_mb: int = 0
     fix_old_bios: bool = False
-    use_rufus_mbr: bool = True
-    rufus_mbr_bios_id: str = "0x80"
+    use_smartboot_mbr: bool = True
+    smartboot_mbr_bios_id: str = "0x80"
     verify_after_write: bool = False
     uefi_ntfs_helper: bool = False
 
@@ -215,8 +215,8 @@ class ImageWriter:
                 mount_dir=mount_dir,
                 boot_selection=request.boot_selection,
                 scheme=resolved_scheme,
-                use_rufus_mbr=request.use_rufus_mbr,
-                rufus_mbr_bios_id=request.rufus_mbr_bios_id,
+                use_smartboot_mbr=request.use_smartboot_mbr,
+                smartboot_mbr_bios_id=request.smartboot_mbr_bios_id,
                 log=log,
             )
 
@@ -377,7 +377,7 @@ class ImageWriter:
 
 
 def write_wtg_san_policy(mount_dir: Path) -> Path:
-    """Write Rufus-compatible SAN policy preventing internal disks from auto-mounting."""
+    """Write SmartBoot SAN policy preventing internal disks from auto-mounting."""
     panther_dir = mount_dir / "Windows" / "System32" / "Sysprep"
     panther_dir.mkdir(parents=True, exist_ok=True)
     san_xml = panther_dir / "san_policy.xml"
@@ -417,7 +417,7 @@ def verify_written_tree(mount_dir: Path, cancel_check: Optional[Callable[[], boo
 
 
 def build_autounattend_xml(opts: WindowsCustomizeOptions) -> str:
-    """Build a Rufus-compatible autounattend.xml customization payload."""
+    """Build a SmartBoot autounattend.xml customization payload."""
     bypass_cmds = []
     if opts.bypass_tpm_ram_secureboot:
         for idx, key in enumerate(
