@@ -231,10 +231,15 @@ class TestSmartBootFeatures(unittest.TestCase):
         w._set_language("Deutsch (de-DE)")
         self.assertEqual(w.start_button.text(), "START")
         self.assertEqual(w.close_button.text(), "SCHLIESSEN")
+        self.assertEqual(w.chk_usb_hdd.text(), "USB-Festplatten auflisten")
+        self.assertEqual(w.chk_quick_format.text(), "Schnellformatierung")
+        self.assertEqual(w.adv_drive_toggle.text(), "▾  Erweiterte Laufwerkseigenschaften ausblenden")
+        self.assertEqual(w.adv_format_toggle.text(), "▾  Erweiterte Formatierungsoptionen ausblenden")
         w.close()
 
-    def test_res_assets_and_localization(self) -> None:
-        from resources import list_locales, load_bytes_resource, load_locale, load_text_resource
+    def test_res_assets_bundle_and_localization(self) -> None:
+        from imaging.device import detect_device_locks
+        from resources import list_locales, load_bytes_resource, load_locale, load_text_resource, verify_resource_digest
 
         for subdir in (
             "mbr", "uefi", "syslinux", "grub", "grub2", "freedos",
@@ -242,12 +247,57 @@ class TestSmartBootFeatures(unittest.TestCase):
         ):
             self.assertTrue((ROOT / "res" / subdir).is_dir(), f"Missing res/{subdir}")
 
-        self.assertEqual(len(load_bytes_resource("mbr", "mbr.bin")), 440)
-        self.assertIn("SMARTBOOT_MBR", load_bytes_resource("mbr", "mbr.bin").decode("latin-1"))
-        self.assertIn("<svg", load_text_resource("icons", "smartboot.svg"))
-        self.assertTrue(load_bytes_resource("icons", "smartboot.ico").startswith(b"\x00\x00\x01\x00"))
-        self.assertIn("Syslinux", load_text_resource("syslinux", "syslinux.cfg"))
-        self.assertIn("GRUB", load_text_resource("grub2", "grub.cfg"))
+        # Real x86 LBA MBR (INT 13h AH=42h -> B4 42 CD 13) & signature
+        mbr_bytes = load_bytes_resource("mbr", "mbr.bin", app_root=ROOT)
+        self.assertEqual(len(mbr_bytes), 440)
+        self.assertIn(b"SMARTBOOT_MBR", mbr_bytes)
+        self.assertIn(b"\xB4\x42\xCD\x13", mbr_bytes)
+
+        # Real FAT12 UEFI:NTFS helper image containing BOOTX64.EFI + startup.nsh
+        uefi_img = load_bytes_resource("uefi", "uefi-ntfs.img", app_root=ROOT)
+        self.assertEqual(len(uefi_img), 1024 * 1024)
+        self.assertEqual(uefi_img[510:512], b"\x55\xAA")
+        self.assertIn(b"UEFI_NTFS", uefi_img[:512])
+        self.assertIn(b"BOOTX64 EFI", uefi_img)
+
+        self.assertIn("<svg", load_text_resource("icons", "smartboot.svg", app_root=ROOT))
+        self.assertTrue(load_bytes_resource("icons", "smartboot.ico", app_root=ROOT).startswith(b"\x00\x00\x01\x00"))
+        self.assertIn("Syslinux", load_text_resource("syslinux", "syslinux.cfg", app_root=ROOT))
+        self.assertIn("GRUB", load_text_resource("grub2", "grub.cfg", app_root=ROOT))
+        self.assertIn("/Product Server", load_text_resource("setup", "in_place_bypass.cmd", app_root=ROOT))
+
+        # Packed resource bundle fallback & SHA-256 verification
+        with tempfile.TemporaryDirectory() as tmp:
+            import shutil
+
+            fake_root = Path(tmp)
+            packed_res = ROOT / "res" / "smartboot.res"
+            packed_manifest = ROOT / "res" / "manifest.json"
+            self.assertTrue(packed_res.is_file())
+            self.assertTrue(packed_manifest.is_file())
+
+            (fake_root / "res").mkdir()
+            shutil.copy2(packed_res, fake_root / "res" / "smartboot.res")
+            shutil.copy2(packed_manifest, fake_root / "res" / "manifest.json")
+
+            bundled_mbr = load_bytes_resource("mbr", "mbr.bin", app_root=fake_root)
+            self.assertEqual(bundled_mbr, mbr_bytes)
+            self.assertTrue(verify_resource_digest("mbr/mbr.bin", bundled_mbr, app_root=fake_root))
+            self.assertFalse(verify_resource_digest("mbr/mbr.bin", b"tampered", app_root=fake_root))
+            self.assertIn("Français (fr-FR)", list_locales(fake_root))
+
+        # Portable smartboot.ini override precedence
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_file = Path(tmp) / "smartboot.ini"
+            ini_file.write_text("[SmartBoot]\nDarkMode = 1\nBiosId = 0x82\n", encoding="utf-8")
+            store = SettingsStore(Path(tmp) / "settings.json", ini_path=ini_file)
+            loaded = store.load()
+            self.assertTrue(loaded.dark_mode)
+            self.assertEqual(loaded.smartboot_mbr_bios_id, "0x82")
+
+        # Device lock detection helper returns cleanly
+        locks = detect_device_locks(UsbDevice("/dev/nonexistent_smartboot", "Test", 1024**3), ROOT)
+        self.assertIsInstance(locks, list)
 
         locales = list_locales(ROOT)
         self.assertIn("English (en-US)", locales)

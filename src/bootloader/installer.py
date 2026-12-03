@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from imaging.iso import ImageInfo
-from resources import load_text_resource
+from resources import load_bytes_resource, load_text_resource
 from usb.devices import UsbDevice
 
 
@@ -142,14 +142,19 @@ class BootloaderInstaller:
         bios_id_str: str,
         log: Optional[Callable[[str], None]],
     ) -> None:
-        custom_mbr = self.res / "mbr" / "mbr.bin"
-        if custom_mbr.is_file() and custom_mbr.stat().st_size >= 440:
-            code = custom_mbr.read_bytes()[:440]
+        try:
+            bios_id = max(0x80, min(0xFF, int(bios_id_str, 16)))
+        except ValueError:
+            bios_id = 0x80
+
+        mbr_blob = load_bytes_resource("mbr", "mbr.bin", b"", self.res.parent)
+        if len(mbr_blob) >= 440:
+            code_arr = bytearray(mbr_blob[:440])
+            # Update MOV DL, <drive> byte if using SmartBoot LBA MBR layout (opcode 0xB2 at offset 30)
+            if len(code_arr) > 31 and code_arr[30] == 0xB2:
+                code_arr[31] = bios_id
+            code = bytes(code_arr)
         else:
-            try:
-                bios_id = int(bios_id_str, 16)
-            except ValueError:
-                bios_id = 0x80
             code = build_mbr_boot_code(bios_id)
         if not os.path.exists(device.device_id):
             return

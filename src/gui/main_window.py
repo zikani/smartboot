@@ -345,6 +345,7 @@ class MainWindow(QMainWindow):
         self._dark_mode = self._settings.dark_mode
         self._expand_advanced_default = self._settings.expand_advanced
         self._language = self._settings.language
+        self._loc: dict[str, str] = load_locale(self._language, self.app_root)
         self._op_start_ts: float | None = None
 
         preset = preset or {}
@@ -752,16 +753,16 @@ class MainWindow(QMainWindow):
 
     def _toggle_adv_drive(self, checked: bool) -> None:
         self.adv_drive_panel.setVisible(checked)
-        self.adv_drive_toggle.setText(
-            "▾  Hide advanced drive properties" if checked else "▸  Show advanced drive properties"
-        )
+        key = "hide_adv_drive" if checked else "show_adv_drive"
+        default = "▾  Hide advanced drive properties" if checked else "▸  Show advanced drive properties"
+        self.adv_drive_toggle.setText(self._loc.get(key, default))
         self._fit_window_height()
 
     def _toggle_adv_format(self, checked: bool) -> None:
         self.adv_format_panel.setVisible(checked)
-        self.adv_format_toggle.setText(
-            "▾  Hide advanced format options" if checked else "▸  Show advanced format options"
-        )
+        key = "hide_adv_format" if checked else "show_adv_format"
+        default = "▾  Hide advanced format options" if checked else "▸  Show advanced format options"
+        self.adv_format_toggle.setText(self._loc.get(key, default))
         self._fit_window_height()
 
     def _fit_window_height(self) -> None:
@@ -1110,7 +1111,7 @@ class MainWindow(QMainWindow):
         self._append_log(message)
         if ok:
             self.progress.setValue(100)
-            self._set_status("READY")
+            self._set_status(self._loc.get("ready", "READY"))
         else:
             self._set_status(message)
             QMessageBox.warning(self, "SmartBoot", message)
@@ -1131,25 +1132,48 @@ class MainWindow(QMainWindow):
             menu.addAction(act)
         menu.exec(self.lang_btn.mapToGlobal(self.lang_btn.rect().topLeft()))
 
+    def _apply_localization(self, loc: dict[str, str]) -> None:
+        if not loc:
+            return
+        self._hdr_drive.setText(loc.get("drive_properties", "Drive Properties"))
+        self._lbl_device.setText(loc.get("device", "Device"))
+        self._lbl_boot.setText(loc.get("boot_selection", "Boot selection"))
+        self.select_button.setText(loc.get("select", "SELECT"))
+        self._lbl_scheme.setText(loc.get("partition_scheme", "Partition scheme"))
+        self._lbl_target.setText(loc.get("target_system", "Target system"))
+
+        drv_key = "hide_adv_drive" if self.adv_drive_toggle.isChecked() else "show_adv_drive"
+        drv_def = "▾  Hide advanced drive properties" if self.adv_drive_toggle.isChecked() else "▸  Show advanced drive properties"
+        self.adv_drive_toggle.setText(loc.get(drv_key, drv_def))
+        self.chk_usb_hdd.setText(loc.get("list_usb_hdd", "List USB Hard Drives"))
+        self.chk_old_bios.setText(loc.get("fix_old_bios", "Add fixes for old BIOSes (extra partition, align, etc.)"))
+        self.chk_smartboot_mbr.setText(loc.get("use_smartboot_mbr", "Use SmartBoot MBR with BIOS ID"))
+
+        self._hdr_format.setText(loc.get("format_options", "Format Options"))
+        self._lbl_label.setText(loc.get("volume_label", "Volume label"))
+        self._lbl_fs.setText(loc.get("file_system", "File system"))
+        self._lbl_cluster.setText(loc.get("cluster_size", "Cluster size"))
+
+        fmt_key = "hide_adv_format" if self.adv_format_toggle.isChecked() else "show_adv_format"
+        fmt_def = "▾  Hide advanced format options" if self.adv_format_toggle.isChecked() else "▸  Show advanced format options"
+        self.adv_format_toggle.setText(loc.get(fmt_key, fmt_def))
+        self.chk_quick_format.setText(loc.get("quick_format", "Quick format"))
+        self.chk_extended_label.setText(loc.get("extended_label", "Create extended label and icon files"))
+        self.chk_verify.setText(loc.get("verify_written", "Verify written image / files (SHA-256 read-back)"))
+        self.chk_bad_blocks.setText(loc.get("bad_blocks", "Check device for bad blocks"))
+
+        self._hdr_status.setText(loc.get("status", "Status"))
+        self.start_button.setText(loc.get("start", "START"))
+        if self._write_running():
+            self.close_button.setText(loc.get("cancel", "CANCEL"))
+        else:
+            self.close_button.setText(loc.get("close", "CLOSE"))
+            self._set_status(loc.get("ready", "READY"))
+
     def _set_language(self, lang: str) -> None:
         self._language = lang
-        loc = load_locale(lang, self.app_root)
-        if loc:
-            self._hdr_drive.setText(loc.get("drive_properties", "Drive Properties"))
-            self._lbl_device.setText(loc.get("device", "Device"))
-            self._lbl_boot.setText(loc.get("boot_selection", "Boot selection"))
-            self.select_button.setText(loc.get("select", "SELECT"))
-            self._lbl_scheme.setText(loc.get("partition_scheme", "Partition scheme"))
-            self._lbl_target.setText(loc.get("target_system", "Target system"))
-            self._hdr_format.setText(loc.get("format_options", "Format Options"))
-            self._lbl_label.setText(loc.get("volume_label", "Volume label"))
-            self._lbl_fs.setText(loc.get("file_system", "File system"))
-            self._lbl_cluster.setText(loc.get("cluster_size", "Cluster size"))
-            self._hdr_status.setText(loc.get("status", "Status"))
-            self.start_button.setText(loc.get("start", "START"))
-            if not self._write_running():
-                self.close_button.setText(loc.get("close", "CLOSE"))
-                self._set_status(loc.get("ready", "READY"))
+        self._loc = load_locale(lang, self.app_root)
+        self._apply_localization(self._loc)
         self._append_log(f"Application locale set to: {lang}")
 
     def _open_settings(self) -> None:
@@ -1193,7 +1217,7 @@ class MainWindow(QMainWindow):
 
     def _set_busy(self, busy: bool) -> None:
         self.start_button.setEnabled(not busy)
-        self.close_button.setText("CANCEL" if busy else "CLOSE")
+        self.close_button.setText(self._loc.get("cancel", "CANCEL") if busy else self._loc.get("close", "CLOSE"))
         self.close_button.setEnabled(True)
         for w in (
             self.device_combo,
@@ -1251,6 +1275,8 @@ class MainWindow(QMainWindow):
         if self._expand_advanced_default:
             self.adv_drive_toggle.setChecked(True)
             self.adv_format_toggle.setChecked(True)
+        if self._loc:
+            self._apply_localization(self._loc)
 
     def _save_settings(self) -> None:
         self._settings.dark_mode = self._dark_mode

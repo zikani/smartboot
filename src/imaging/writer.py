@@ -17,9 +17,10 @@ from typing import Callable, Optional
 
 from bootloader.installer import BootloaderInstaller
 from imaging.compressed import is_compressed_image, open_image_stream
-from imaging.device import CHUNK_SIZE, open_device
+from imaging.device import CHUNK_SIZE, detect_device_locks, open_device
 from imaging.formatter import DiskFormatter
 from imaging.iso import ImageKind, extract_iso_python, probe_image
+from resources import load_text_resource
 from usb.devices import UsbDevice, format_size
 
 FAT32_MAX_FILE = 4 * 1024 * 1024 * 1024 - 1
@@ -96,6 +97,10 @@ class ImageWriter:
 
         if request.bad_block_check:
             self._run_bad_block_scan(request.device, request.bad_block_passes, progress, log, cancel)
+
+        locks = detect_device_locks(request.device)
+        if locks:
+            log(f"Notice — processes holding handles on target: {'; '.join(locks)}")
 
         use_raw_dd = (
             request.boot_selection == "iso"
@@ -207,6 +212,10 @@ class ImageWriter:
                     xml_path = mount_dir / "autounattend.xml"
                     xml_path.write_text(build_autounattend_xml(request.windows_customize), encoding="utf-8")
                     log("Wrote Windows User Experience autounattend.xml.")
+                    if request.windows_customize.bypass_tpm_ram_secureboot:
+                        cmd_txt = load_text_resource("setup", "in_place_bypass.cmd")
+                        if cmd_txt:
+                            (mount_dir / "SmartBoot_InPlace_Upgrade.cmd").write_text(cmd_txt, encoding="utf-8")
 
             _check_cancel(cancel)
             progress(88)

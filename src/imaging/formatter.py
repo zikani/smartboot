@@ -255,9 +255,22 @@ class DiskFormatter:
                 finally:
                     shutil.rmtree(tmp_p, ignore_errors=True)
         elif uefi_ntfs_helper and not has_persistence and os.path.exists(part2):
-            vfat = shutil.which("mkfs.vfat") or shutil.which("mkfs.fat")
-            if vfat:
-                subprocess.run([vfat, "-F", "16", "-n", "UEFI_NTFS", part2], capture_output=True, timeout=30)
+            uefi_img = load_bytes_resource("uefi", "uefi-ntfs.img")
+            if uefi_img and len(uefi_img) >= 512:
+                try:
+                    with open(part2, "wb") as p2_out:
+                        p2_out.write(uefi_img)
+                        p2_out.flush()
+                        os.fsync(p2_out.fileno())
+                    if log:
+                        log(f"Wrote UEFI:NTFS helper image ({len(uefi_img)} bytes) to {part2}.")
+                except OSError as exc:
+                    if log:
+                        log(f"Could not write UEFI:NTFS image to {part2}: {exc}")
+            else:
+                vfat = shutil.which("mkfs.vfat") or shutil.which("mkfs.fat")
+                if vfat:
+                    subprocess.run([vfat, "-F", "16", "-n", "UEFI_NTFS", part2], capture_output=True, timeout=30)
 
         mount_dir = Path(tempfile.mkdtemp(prefix="smartboot_mnt_"))
         mnt = subprocess.run(["mount", part1, str(mount_dir)], capture_output=True, text=True, timeout=20)

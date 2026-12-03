@@ -9,7 +9,8 @@ import shutil
 import subprocess
 import sys
 from ctypes import wintypes
-from typing import Protocol
+from pathlib import Path
+from typing import Optional, Protocol
 
 from usb.devices import UsbDevice
 
@@ -358,6 +359,43 @@ def _dismount_disk(disk_number: int) -> None:
     output = ((result.stdout or "") + (result.stderr or "")).strip()
     if result.returncode != 0 or "DiskPart has encountered an error" in output:
         raise DeviceError(f"diskpart failed to prepare disk {disk_number}:\n{output}")
+
+
+def detect_device_locks(device: UsbDevice, app_root: Optional[Path] = None) -> list[str]:
+    """Inspect open handles/processes referencing the target block device."""
+    locks: list[str] = []
+    if sys.platform == "win32":
+        from resources import get_resource_path
+
+        ps1 = get_resource_path("hogger", "lock_check.ps1", app_root)
+        # Check processes referencing drive letters if present in description
+        m = re.search(r"\b([A-Z]):", device.description)
+        if ps1.is_file() and m:
+            try:
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1), "-DriveLetter", m.group(1)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                out = (proc.stdout or "").strip()
+                if out:
+                    locks.append(out)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return locks
+
+    for tool_args in (["lsof", "-t", device.device_id], ["fuser", "-m", device.device_id]):
+        if shutil.which(tool_args[0]):
+            try:
+                proc = subprocess.run(tool_args, capture_output=True, text=True, timeout=5)
+                pids = (proc.stdout or "").strip()
+                if pids:
+                    locks.append(f"{tool_args[0]}: {pids}")
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return locks
 
 
 def is_admin() -> bool:

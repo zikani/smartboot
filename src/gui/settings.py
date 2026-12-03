@@ -1,13 +1,16 @@
-"""Persistent JSON settings store for SmartBoot UI and advanced preferences."""
+"""Persistent settings store supporting both JSON config and portable INI (res/setup/smartboot.ini)."""
 
 from __future__ import annotations
 
+import configparser
 import json
 import os
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List, Optional
+
+from resources import load_text_resource
 
 
 @dataclass
@@ -27,8 +30,9 @@ class AppSettings:
 
 
 class SettingsStore:
-    def __init__(self, path: Optional[Path] = None) -> None:
+    def __init__(self, path: Optional[Path] = None, ini_path: Optional[Path] = None) -> None:
         self.path = path or self._default_path()
+        self.ini_path = ini_path or (Path.cwd() / "smartboot.ini")
 
     @staticmethod
     def _default_path() -> Path:
@@ -41,17 +45,58 @@ class SettingsStore:
             return Path(tempfile.gettempdir()) / "smartboot_settings.json"
 
     def load(self) -> AppSettings:
-        if not self.path.is_file():
-            return AppSettings()
+        settings = AppSettings()
+
+        # Seed defaults from bundled res/setup/smartboot.ini if present
+        default_ini = load_text_resource("setup", "smartboot.ini")
+        if default_ini:
+            self._apply_ini_text(settings, default_ini)
+
+        if self.path.is_file():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    defaults = asdict(settings)
+                    for k in defaults:
+                        if k in raw:
+                            setattr(settings, k, raw[k])
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        # Portable smartboot.ini in working directory overrides JSON settings
+        if self.ini_path.is_file():
+            try:
+                self._apply_ini_text(settings, self.ini_path.read_text(encoding="utf-8"))
+            except OSError:
+                pass
+        return settings
+
+    @staticmethod
+    def _apply_ini_text(settings: AppSettings, ini_text: str) -> None:
+        cp = configparser.ConfigParser()
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return AppSettings()
-        if not isinstance(raw, dict):
-            return AppSettings()
-        defaults = asdict(AppSettings())
-        filtered = {k: raw[k] for k in defaults if k in raw}
-        return AppSettings(**filtered)
+            cp.read_string(ini_text)
+        except configparser.Error:
+            return
+        if not cp.has_section("SmartBoot"):
+            return
+        sec = cp["SmartBoot"]
+        bool_map = {
+            "DarkMode": "dark_mode",
+            "ShowAdvancedDriveProperties": "expand_advanced",
+            "QuickFormat": "quick_format",
+            "ExtendedLabelIcon": "extended_label_icon",
+            "VerifyAfterWrite": "verify_after_write",
+            "UseSmartBootMBR": "use_smartboot_mbr",
+        }
+        for ini_key, attr in bool_map.items():
+            if ini_key in sec:
+                try:
+                    setattr(settings, attr, sec.getboolean(ini_key))
+                except ValueError:
+                    pass
+        if "BiosId" in sec:
+            settings.smartboot_mbr_bios_id = sec["BiosId"].strip()
 
     def save(self, settings: AppSettings) -> None:
         try:

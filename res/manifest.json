@@ -1,0 +1,110 @@
+{
+  "format": "smartboot-res-v1",
+  "count": 26,
+  "assets": {
+    "freedos/AUTOEXEC.BAT": {
+      "size": 67,
+      "sha256": "7cbfbda08f14812dc775b0fa0c0fa7d5272fe780391a744bb9afb8b59a0d5fb9"
+    },
+    "freedos/FDCONFIG.SYS": {
+      "size": 44,
+      "sha256": "b14b1dd67225b43c895f6f2c4b18abbd13a82cee3a09808205543aa54e2608d2"
+    },
+    "grub/menu.lst": {
+      "size": 77,
+      "sha256": "cf822f44c7927562a7363ed23652e32a749b6b92a16721be07f4df4dc7473130"
+    },
+    "grub2/grub.cfg": {
+      "size": 98,
+      "sha256": "889095ccc329d13df657c470f0acd49c88590eff1c2fd5b431bc6d1c055b2135"
+    },
+    "hogger/lock_check.ps1": {
+      "size": 561,
+      "sha256": "dacfc5439c668150e1b3e6a61986517679e7351c5378fab27a496fb4bea8729b"
+    },
+    "icons/smartboot.ico": {
+      "size": 1150,
+      "sha256": "5762dd26e4dcd86c568886e214fe63399db6cd2a06389f4369a911aeaf048557"
+    },
+    "icons/smartboot.svg": {
+      "size": 392,
+      "sha256": "6acfd7799a4f54c64eeb8d086fd04a8f1b01fae203d8038c1713c7605fd4fa09"
+    },
+    "loc/de-DE.json": {
+      "size": 1219,
+      "sha256": "2fb2345ae12f5b452690347c2dcfe314ce1f757a1dba2558c7505fa97dcebf13"
+    },
+    "loc/en-US.json": {
+      "size": 1099,
+      "sha256": "37eaad0cede33e7b51b8945fb113043817d550bec0a536b1cef3f5c57d9eb517"
+    },
+    "loc/es-ES.json": {
+      "size": 1211,
+      "sha256": "098015295c86e0590098817b7f620de9fc4709085df238b92a330bb4e06cf9e9"
+    },
+    "loc/fr-FR.json": {
+      "size": 1256,
+      "sha256": "2b42b5206ce486a9220162e540ceee604cc6bb20719a695c3935f0ebd41b2c16"
+    },
+    "mbr/README.md": {
+      "size": 301,
+      "sha256": "c02502f19153673ce0a6ef813b00599b619cee46e7e2fa39005761e22df2bfd8"
+    },
+    "mbr/build_mbr.py": {
+      "size": 3277,
+      "sha256": "4642dfaa48d9468a5cbdb013e8c844d95d4567f2942273b4fb99897e33a12ca1"
+    },
+    "mbr/mbr.bin": {
+      "size": 440,
+      "sha256": "d562e753342275796f0c500c575b32b98025d8534d57b263696cdbed5fb8e597"
+    },
+    "md5/algorithms.json": {
+      "size": 140,
+      "sha256": "21e93d1e1b1ab38d50e8e1fbe967f45cd2ae4f2b734817f83642edd5f87cacb4"
+    },
+    "scripts/pack_resources.py": {
+      "size": 1585,
+      "sha256": "5eb49ddd0d559b2d4dec8c84d754a8c54de0ae6d448f03abf5800263c91c0e98"
+    },
+    "scripts/san_policy.xml": {
+      "size": 367,
+      "sha256": "dec101c5b000cd76d5f0f22f6785f07fb1174076a6a47f6da95d15e1706bad37"
+    },
+    "scripts/unattend_template.xml": {
+      "size": 634,
+      "sha256": "f05270c9bfb417fe215529650b9d3e246cb21810ecf846f7fa2fecc0a5c00c36"
+    },
+    "setup/autorun.inf": {
+      "size": 45,
+      "sha256": "4c0188fa0cc825113c77416ac426d8275eba1557cbc1afb68b79027a1a435645"
+    },
+    "setup/in_place_bypass.cmd": {
+      "size": 345,
+      "sha256": "3bb3fbc8aa6f0ea3818f64e79d6a8099267d427967cc4b7f262be97cae9eb85f"
+    },
+    "setup/smartboot.ini": {
+      "size": 180,
+      "sha256": "f2b6c8361f7197d4058c6c89f554a33a954db45fa61ca5c0e1d1b040dc4d7321"
+    },
+    "syslinux/syslinux.cfg": {
+      "size": 110,
+      "sha256": "94ba074e363ee1747dff2413ed6e5c161fdabdf31746f3d83e17bc606134e995"
+    },
+    "uefi/build_uefi_ntfs.py": {
+      "size": 4809,
+      "sha256": "63a34120fda04228c93f11298753aaf4efa2e4cb2882f965977ba943fd7336d0"
+    },
+    "uefi/startup.nsh": {
+      "size": 170,
+      "sha256": "15f6e3003e3fca938b0d8863b81799600e672662035ee0ad867012f0e5618cde"
+    },
+    "uefi/uefi-ntfs.img": {
+      "size": 1048576,
+      "sha256": "8c3aefb76260be5af55f495f061d0d1eff1a5b978f059d19d83b1a84fad65bc3"
+    },
+    "uefi/uefi_ntfs.cfg": {
+      "size": 126,
+      "sha256": "f1d5b137a904843c9838201300f72de67dd8107f4de7a89e9a165979a079c8f3"
+    }
+  }
+}
