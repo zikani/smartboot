@@ -327,11 +327,12 @@ _FILESYSTEMS = [
 class MainWindow(QMainWindow):
     """SmartBoot PyQt6 main window."""
 
-    def __init__(self, app_root: Path, preset: dict | None = None) -> None:
+    def __init__(self, app_root: Path, preset: dict | None = None, auto_scan: bool = True) -> None:
         super().__init__()
         self.app_root = app_root
         self._writer = ImageWriter(BootloaderInstaller(app_root))
         self._cancel = threading.Event()
+        self._closing = False
         self._scan_thread: DeviceScanThread | None = None
         self._probe_thread: IsoProbeThread | None = None
         self._write_thread: WriteThread | None = None
@@ -377,7 +378,8 @@ class MainWindow(QMainWindow):
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.timeout.connect(self._tick_elapsed)
 
-        self.refresh_devices()
+        if auto_scan:
+            self.refresh_devices()
 
     # ------------------------------------------------------------------
     # Drag & Drop
@@ -768,7 +770,12 @@ class MainWindow(QMainWindow):
         self._fit_window_height()
 
     def _fit_window_height(self) -> None:
-        QTimer.singleShot(0, lambda: self.resize(self.width(), max(540, self.sizeHint().height())))
+        if not self._closing:
+            QTimer.singleShot(0, self._apply_fitted_height)
+
+    def _apply_fitted_height(self) -> None:
+        if not self._closing:
+            self.resize(self.width(), max(540, self.sizeHint().height()))
 
     def _on_boot_selection_changed(self) -> None:
         self._sync_boot_controls()
@@ -1282,7 +1289,9 @@ class MainWindow(QMainWindow):
             self._append_log("Cheat Mode (Alt+E): Enabled BIOS or UEFI dual target.")
 
     def _restore_settings(self) -> None:
+        self.chk_usb_hdd.blockSignals(True)
         self.chk_usb_hdd.setChecked(self._settings.list_usb_hdd)
+        self.chk_usb_hdd.blockSignals(False)
         self.chk_quick_format.setChecked(self._settings.quick_format)
         self.chk_extended_label.setChecked(self._settings.extended_label_icon)
         self.chk_verify.setChecked(self._settings.verify_after_write)
@@ -1318,11 +1327,18 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "SmartBoot", message)
 
     def closeEvent(self, event) -> None:
+        self._closing = True
+        self._elapsed_timer.stop()
+        self._log_dialog.close()
         self._save_settings()
         self._cancel.set()
-        for thread in (self._scan_thread, self._probe_thread, self._write_thread):
+        for attr in ("_scan_thread", "_probe_thread", "_write_thread"):
+            thread = getattr(self, attr, None)
             if thread is not None and thread.isRunning():
-                thread.wait(3000)
+                if not thread.wait(5000):
+                    thread.terminate()
+                    thread.wait(1000)
+            setattr(self, attr, None)
         super().closeEvent(event)
 
 

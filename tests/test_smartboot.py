@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
+_TEST_QT_APP = None
+
 from bootloader.installer import BootloaderInstaller, build_mbr_boot_code, validate_pe_efi_binary
 from gui.settings import AppSettings, SettingsStore
 from imaging.compressed import is_compressed_image, open_image_stream
@@ -233,16 +235,21 @@ class TestSmartBootFeatures(unittest.TestCase):
             self.assertEqual(loaded.smartboot_mbr_bios_id, "0x81")
 
     def test_gui_mainwindow_controls(self) -> None:
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
         from PyQt6.QtWidgets import QApplication
         from gui.main_window import MainWindow
 
-        app = QApplication.instance() or QApplication([])
-        w = MainWindow(ROOT)
+        app = QApplication.instance() or QApplication([sys.argv[0]])
+        global _TEST_QT_APP
+        _TEST_QT_APP = app
+        w = MainWindow(ROOT, auto_scan=False)
         w.show()
         self.assertEqual(w.windowTitle(), "SmartBoot 2.0")
         w.adv_drive_toggle.setChecked(True)
         w.adv_format_toggle.setChecked(True)
+        app.processEvents()
         self.assertFalse(w.adv_drive_panel.isHidden())
         self.assertFalse(w.adv_format_panel.isHidden())
         self.assertFalse(w.chk_verify.isHidden())
@@ -260,9 +267,14 @@ class TestSmartBootFeatures(unittest.TestCase):
 
         sd = SettingsDialog(False, False, w, loc=w._loc)
         self.assertEqual(sd.windowTitle(), "Einstellungen")
+        sd.close()
         wue = WindowsExperienceDialog(w, loc=w._loc)
         self.assertEqual(wue.windowTitle(), "Windows-Benutzererfahrung")
+        wue.close()
         w.close()
+        app.processEvents()
+        w.deleteLater()
+        app.processEvents()
 
     def test_cross_platform_formatter_and_bad_block_scan(self) -> None:
         # Windows diskpart multi-partition + persistence + UEFI:NTFS script

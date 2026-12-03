@@ -35,7 +35,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1 libegl1 libxkbcommon-x11-0 libdbus-1-3 libxcb-cursor0
+          sudo apt-get install -y --no-install-recommends xvfb libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libfreetype6 libdbus-1-3 libxcb-cursor0 libglib2.0-0 libx11-6 libxrender1 libxcb1 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0
 
       - name: Install dependencies
         run: |
@@ -43,15 +43,18 @@ jobs:
           pip install -r requirements.txt
 
       - name: Rebuild assets & verify suite
-        env:
-          QT_QPA_PLATFORM: offscreen
+        shell: bash
         run: |
           python res/mbr/build_mbr.py
           python res/uefi/build_uefi_ntfs.py
           python res/freedos/build_dos.py
           python res/scripts/pack_resources.py
           python -m compileall -q main.py src res
-          python -m unittest discover -s tests -v
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            xvfb-run -a python -X faulthandler -m unittest discover -s tests -v
+          else
+            python -X faulthandler -m unittest discover -s tests -v
+          fi
 
   build-release:
     name: Package Release (${{ matrix.os }})
@@ -90,7 +93,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1 libegl1 libxkbcommon-x11-0 libdbus-1-3 libxcb-cursor0
+          sudo apt-get install -y --no-install-recommends libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libfreetype6 libdbus-1-3 libxcb-cursor0 libglib2.0-0 libx11-6 libxrender1 libxcb1 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0
 
       - name: Install dependencies & PyInstaller
         run: |
