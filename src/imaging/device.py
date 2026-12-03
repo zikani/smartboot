@@ -1,14 +1,11 @@
-"""Platform raw-device backends.
-
-Windows is implemented first. The backend opens the physical drive, writes
-sectors sequentially, and supports seeking for later partition-table edits.
-"""
+"""Platform raw-device backends for Windows, Linux, and macOS."""
 
 from __future__ import annotations
 
 import ctypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 from ctypes import wintypes
@@ -26,6 +23,9 @@ OPEN_EXISTING = 3
 FILE_ATTRIBUTE_NORMAL = 0x00000080
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
+_SAFE_LINUX_DEV_RE = re.compile(r"^/dev/(sd[a-z]+|nvme\d+n\d+|mmcblk\d+|vd[a-z]+|loop\d+)$")
+_SAFE_DARWIN_DEV_RE = re.compile(r"^/dev/r?disk\d+$")
+
 
 class DeviceError(RuntimeError):
     """The target device could not be opened or written."""
@@ -34,8 +34,148 @@ class DeviceError(RuntimeError):
 class DeviceBackend(Protocol):
     def seek(self, offset: int) -> None: ...
     def write(self, data: bytes) -> None: ...
+    def read(self, size: int) -> bytes: ...
     def flush(self) -> None: ...
     def close(self) -> None: ...
+
+
+class LinuxDeviceBackend:
+    """Raw read/write access to a Linux block device or loop device."""
+
+    def __init__(self, device: UsbDevice) -> None:
+        self.device = device
+        self._path = device.device_id.strip()
+        self._fd: int | None = None
+
+    def open(self) -> None:
+        if not sys.platform.startswith("linux"):
+            raise DeviceError("Linux backend requires Linux.")
+        if not _SAFE_LINUX_DEV_RE.match(self._path):
+            raise DeviceError(f"Refusing unsafe device path: {self._path}")
+        if self._path == "/dev/sda":
+            raise DeviceError("Refusing the system disk: /dev/sda")
+        if not os.path.exists(self._path):
+            raise DeviceError(f"Device node does not exist: {self._path}")
+
+        self._unmount_all()
+        if shutil.which("wipefs"):
+            subprocess.run(["wipefs", "-a", self._path], capture_output=True, timeout=20)
+
+        flags = os.O_RDWR | getattr(os, "O_SYNC", 0)
+        try:
+            self._fd = os.open(self._path, flags)
+        except PermissionError as exc:
+            raise DeviceError(
+                f"Permission denied opening {self._path}. Run SmartBoot as root (sudo)."
+            ) from exc
+        except OSError as exc:
+            raise DeviceError(f"Cannot open {self._path}: {exc}") from exc
+
+    def _unmount_all(self) -> None:
+        for idx in range(1, 16):
+            sep = "p" if self._path[-1].isdigit() else ""
+            part = f"{self._path}{sep}{idx}"
+            if os.path.exists(part):
+                subprocess.run(["umount", "-f", part], capture_output=True, timeout=15)
+        subprocess.run(["umount", "-f", self._path], capture_output=True, timeout=15)
+
+    def seek(self, offset: int) -> None:
+        self._require_fd()
+        os.lseek(self._fd, offset, os.SEEK_SET)
+
+    def write(self, data: bytes) -> None:
+        self._require_fd()
+        view = memoryview(data)
+        total = len(view)
+        written = 0
+        while written < total:
+            n = os.write(self._fd, view[written:])
+            if n <= 0:
+                raise DeviceError(f"Short write on {self._path} at {written}/{total}")
+            written += n
+
+    def read(self, size: int) -> bytes:
+        self._require_fd()
+        return os.read(self._fd, size)
+
+    def flush(self) -> None:
+        self._require_fd()
+        os.fsync(self._fd)
+        if shutil.which("blockdev"):
+            subprocess.run(["blockdev", "--rereadpt", self._path], capture_output=True, timeout=15)
+
+    def close(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+
+    def _require_fd(self) -> None:
+        if self._fd is None:
+            raise DeviceError(f"Device {self._path} is not open")
+
+
+class DarwinDeviceBackend:
+    """Raw read/write access to a macOS /dev/rdiskN device."""
+
+    def __init__(self, device: UsbDevice) -> None:
+        self.device = device
+        raw = device.device_id.strip()
+        if raw.startswith("/dev/disk"):
+            raw = raw.replace("/dev/disk", "/dev/rdisk", 1)
+        self._path = raw
+        self._block_path = raw.replace("/dev/rdisk", "/dev/disk", 1)
+        self._fd: int | None = None
+
+    def open(self) -> None:
+        if sys.platform != "darwin":
+            raise DeviceError("macOS backend requires macOS.")
+        if not _SAFE_DARWIN_DEV_RE.match(self._path) or self._block_path == "/dev/disk0":
+            raise DeviceError(f"Refusing unsafe or system macOS device: {self._path}")
+        subprocess.run(
+            ["diskutil", "unmountDisk", "force", self._block_path],
+            capture_output=True,
+            timeout=30,
+        )
+        try:
+            self._fd = os.open(self._path, os.O_RDWR)
+        except OSError as exc:
+            raise DeviceError(f"Cannot open {self._path}: {exc}") from exc
+
+    def seek(self, offset: int) -> None:
+        if self._fd is None:
+            raise DeviceError("Device not open")
+        os.lseek(self._fd, offset, os.SEEK_SET)
+
+    def write(self, data: bytes) -> None:
+        if self._fd is None:
+            raise DeviceError("Device not open")
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(self._fd, view[written:])
+            if n <= 0:
+                raise DeviceError("Write failed on macOS raw disk")
+            written += n
+
+    def read(self, size: int) -> bytes:
+        if self._fd is None:
+            raise DeviceError("Device not open")
+        return os.read(self._fd, size)
+
+    def flush(self) -> None:
+        if self._fd is not None:
+            os.fsync(self._fd)
+
+    def close(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
 
 
 class WindowsDeviceBackend:
@@ -55,7 +195,7 @@ class WindowsDeviceBackend:
         _dismount_disk(disk_number)
         handle = _k32().CreateFileW(
             self._path,
-            GENERIC_WRITE,
+            GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
@@ -87,6 +227,15 @@ class WindowsDeviceBackend:
                     f"Write failed on {self._path} after {written_total} bytes"
                 )
             written_total += written.value
+
+    def read(self, size: int) -> bytes:
+        self._require_handle()
+        buf = ctypes.create_string_buffer(size)
+        read_bytes = wintypes.DWORD(0)
+        ok = bool(_k32().ReadFile(self._handle, buf, size, ctypes.byref(read_bytes), None))
+        if not ok:
+            raise DeviceError(f"Read failed on {self._path}")
+        return buf.raw[: read_bytes.value]
 
     def flush(self) -> None:
         self._require_handle()
@@ -124,6 +273,14 @@ def _k32():
         _kernel32.WriteFile.argtypes = [
             wintypes.HANDLE,
             ctypes.c_char_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPVOID,
+        ]
+        _kernel32.ReadFile.restype = wintypes.BOOL
+        _kernel32.ReadFile.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
             wintypes.DWORD,
             ctypes.POINTER(wintypes.DWORD),
             wintypes.LPVOID,
@@ -218,7 +375,11 @@ def open_device(device: UsbDevice) -> DeviceBackend:
         backend.open()
         return backend
     if sys.platform.startswith("linux"):
-        raise DeviceError("Linux raw writes are not implemented yet.")
+        backend = LinuxDeviceBackend(device)
+        backend.open()
+        return backend
     if sys.platform == "darwin":
-        raise DeviceError("macOS raw writes are not implemented yet.")
+        backend = DarwinDeviceBackend(device)
+        backend.open()
+        return backend
     raise DeviceError(f"Unsupported platform: {sys.platform}")

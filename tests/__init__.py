@@ -1,0 +1,1 @@
+"""SmartBoot unit tests."""

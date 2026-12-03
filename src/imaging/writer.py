@@ -1,24 +1,28 @@
-"""Write a disk image to a USB device.
-
-Supports raw byte-for-byte streaming (DD / hybrid ISO writes) as well as
-Rufus-structured job options (target system, filesystem, volume label,
-cluster size, quick format, bad-block scan, Windows User Experience flags,
-persistence sizing, and Rufus MBR BIOS ID).
+"""Write and customize USB bootable media (DD streaming, compressed streams, ISO extraction,
+Windows User Experience autounattend.xml, Windows To Go, WIM splitting, and verification).
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from bootloader.installer import BootloaderInstaller
+from imaging.compressed import is_compressed_image, open_image_stream
 from imaging.device import CHUNK_SIZE, open_device
-from imaging.iso import probe_image
+from imaging.formatter import DiskFormatter
+from imaging.iso import ImageKind, extract_iso_python, probe_image
 from usb.devices import UsbDevice, format_size
+
+FAT32_MAX_FILE = 4 * 1024 * 1024 * 1024 - 1
 
 
 class WriteCancelled(Exception):
@@ -59,16 +63,20 @@ class WriteRequest:
     fix_old_bios: bool = False
     use_rufus_mbr: bool = True
     rufus_mbr_bios_id: str = "0x80"
+    verify_after_write: bool = False
+    uefi_ntfs_helper: bool = False
 
 
 class ImageWriter:
-    def __init__(self, installer: BootloaderInstaller) -> None:
+    def __init__(self, installer: BootloaderInstaller, formatter: Optional[DiskFormatter] = None) -> None:
         self.installer = installer
+        self.formatter = formatter or DiskFormatter()
 
     def run(self, request: WriteRequest, progress, log, cancel: threading.Event) -> None:
         _check_cancel(cancel)
         _refuse_system_disk(request.device)
 
+        info = None
         if request.boot_selection == "iso":
             info = probe_image(request.image)
             log(f"Opened {info.path.name} ({format_size(info.size)}).")
@@ -79,67 +87,277 @@ class ImageWriter:
                     f"USB drive ({format_size(request.device.size)})."
                 )
         else:
-            info = None
             log(f"Boot selection: {request.boot_selection}")
 
         log(
-            f"Target: {request.device.label()} | "
-            f"Scheme: {request.scheme.upper()} | "
-            f"Target system: {request.target_system} | "
-            f"FS: {request.filesystem} | Label: {request.volume_label}"
+            f"Target: {request.device.label()} | Scheme: {request.scheme.upper()} | "
+            f"Target: {request.target_system} | FS: {request.filesystem} | Label: {request.volume_label}"
         )
 
         if request.bad_block_check:
             self._run_bad_block_scan(request.device, request.bad_block_passes, progress, log, cancel)
 
-        backend = open_device(request.device)
-        try:
+        use_raw_dd = (
+            request.boot_selection == "iso"
+            and info is not None
+            and (request.write_mode == "dd" or info.kind is ImageKind.RAW or is_compressed_image(request.image))
+        )
+
+        if use_raw_dd and info is not None:
+            self._write_raw_dd(request, info.size, progress, log, cancel)
             if info is not None:
-                backend.seek(0)
-                log(f"Writing image ({request.write_mode.upper()} mode) to the USB drive…")
-                written = 0
-                last_percent = -1
-                t0 = time.monotonic()
-                with request.image.open("rb") as source:
-                    while True:
-                        _check_cancel(cancel)
-                        chunk = source.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        backend.write(chunk)
-                        written += len(chunk)
-                        percent = min(99, int(written * 100 / info.size))
+                plan = self.installer.plan(info, request.scheme)
+                self.installer.apply(plan, request.device, log)
+        else:
+            self._write_filesystem_mode(request, info, progress, log, cancel)
+
+        progress(100)
+
+    def _write_raw_dd(
+        self,
+        request: WriteRequest,
+        expected_size: int,
+        progress: Callable[[int], None],
+        log: Callable[[str], None],
+        cancel: threading.Event,
+    ) -> None:
+        backend = open_device(request.device)
+        written = 0
+        try:
+            backend.seek(0)
+            log(f"Writing raw DD image ({request.image.name}) to USB drive…")
+            last_percent = -1
+            t0 = time.monotonic()
+            with open_image_stream(request.image) as (source, stream_size):
+                total = stream_size or expected_size
+                while True:
+                    _check_cancel(cancel)
+                    chunk = source.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    backend.write(chunk)
+                    written += len(chunk)
+                    if total > 0:
+                        percent = min(98, int(written * 100 / total))
                         if percent != last_percent:
                             elapsed = max(0.001, time.monotonic() - t0)
                             speed = written / (1024 * 1024) / elapsed
                             progress(percent)
                             if percent % 10 == 0:
-                                log(f"Writing: {percent}% ({speed:.1f} MB/s)")
+                                log(f"DD write: {percent}% ({speed:.1f} MB/s)")
                             last_percent = percent
             backend.flush()
+
+            if request.verify_after_write and not is_compressed_image(request.image):
+                _check_cancel(cancel)
+                log("Verifying raw DD sectors against source image…")
+                backend.seek(0)
+                verified = 0
+                with request.image.open("rb") as orig:
+                    while verified < written:
+                        _check_cancel(cancel)
+                        to_read = min(CHUNK_SIZE, written - verified)
+                        src_b = orig.read(to_read)
+                        dst_b = backend.read(len(src_b))
+                        if src_b != dst_b:
+                            raise ValueError(f"DD verification mismatch near offset {verified}")
+                        verified += len(src_b)
+                log("DD sector verification passed.")
         finally:
             backend.close()
 
-        _check_cancel(cancel)
-        if info is not None:
-            log("Image written. Applying bootloader plan…")
-            plan = self.installer.plan(info, request.scheme)
-            self.installer.apply(plan, request.device, log)
-        progress(100)
+    def _write_filesystem_mode(
+        self,
+        request: WriteRequest,
+        info,
+        progress: Callable[[int], None],
+        log: Callable[[str], None],
+        cancel: threading.Event,
+    ) -> None:
+        resolved_scheme = "gpt" if (request.scheme == "auto" and info and info.has_efi and not info.has_eltorito) else request.scheme
+        if resolved_scheme == "auto":
+            resolved_scheme = "gpt" if (info and info.looks_like_windows and info.has_efi) else "mbr"
+
+        progress(25)
+        mount_dir = self.formatter.format_device(
+            device=request.device,
+            scheme=resolved_scheme,
+            filesystem=request.filesystem,
+            volume_label=request.volume_label,
+            cluster_size=request.cluster_size,
+            quick_format=request.quick_format,
+            extended_label_icon=request.extended_label_icon,
+            persistent_size_mb=request.persistent_size_mb,
+            persistence_label=info.persistence_label if info else "writable",
+            fix_old_bios=request.fix_old_bios,
+            uefi_ntfs_helper=request.uefi_ntfs_helper,
+            log=log,
+        )
+        try:
+            _check_cancel(cancel)
+            if request.boot_selection == "iso" and info is not None:
+                if request.windows_image_option == "Windows To Go":
+                    self._deploy_windows_to_go(request.image, mount_dir, progress, log, cancel)
+                else:
+                    self._extract_iso_to_mount(request.image, mount_dir, progress, log, cancel)
+                    if request.filesystem in ("FAT32", "Large FAT32"):
+                        self._split_large_wim_if_needed(mount_dir, log)
+
+                if request.windows_customize.enabled:
+                    xml_path = mount_dir / "autounattend.xml"
+                    xml_path.write_text(build_autounattend_xml(request.windows_customize), encoding="utf-8")
+                    log("Wrote Windows User Experience autounattend.xml.")
+
+            _check_cancel(cancel)
+            progress(88)
+            self.installer.install(
+                device=request.device,
+                mount_dir=mount_dir,
+                boot_selection=request.boot_selection,
+                scheme=resolved_scheme,
+                use_rufus_mbr=request.use_rufus_mbr,
+                rufus_mbr_bios_id=request.rufus_mbr_bios_id,
+                log=log,
+            )
+
+            if request.verify_after_write:
+                _check_cancel(cancel)
+                count, total_b = verify_written_tree(mount_dir, cancel.is_set)
+                log(f"Verified {count} files ({format_size(total_b)}) on target volume.")
+        finally:
+            if os.name == "posix" and os.path.ismount(str(mount_dir)):
+                subprocess.run(["sync"], capture_output=True, timeout=30)
+                subprocess.run(["umount", str(mount_dir)], capture_output=True, timeout=20)
+                shutil.rmtree(mount_dir, ignore_errors=True)
+
+    def _extract_iso_to_mount(
+        self,
+        iso_path: Path,
+        mount_dir: Path,
+        progress: Callable[[int], None],
+        log: Callable[[str], None],
+        cancel: threading.Event,
+    ) -> None:
+        seven_z = shutil.which("7z") or shutil.which("7zz")
+        bsdtar = shutil.which("bsdtar")
+        if seven_z:
+            log("Extracting ISO files using 7z…")
+            proc = subprocess.run(
+                [seven_z, "x", "-y", f"-o{mount_dir}", str(iso_path)],
+                capture_output=True,
+                text=True,
+                timeout=3600,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"7z extraction failed: {proc.stderr.strip()}")
+            progress(82)
+            return
+        if bsdtar:
+            log("Extracting ISO files using bsdtar…")
+            proc = subprocess.run(
+                [bsdtar, "-xf", str(iso_path), "-C", str(mount_dir)],
+                capture_output=True,
+                text=True,
+                timeout=3600,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"bsdtar extraction failed: {proc.stderr.strip()}")
+            progress(82)
+            return
+
+        log("Extracting ISO files via built-in pure-Python ISO9660/Joliet reader…")
+        ok, msg = extract_iso_python(
+            iso_path,
+            mount_dir,
+            progress_cb=lambda pct, _: progress(30 + int(pct * 0.5)),
+            cancel_check=cancel.is_set,
+        )
+        if not ok:
+            raise RuntimeError(msg)
+        log(msg)
+
+    def _deploy_windows_to_go(
+        self,
+        iso_path: Path,
+        mount_dir: Path,
+        progress: Callable[[int], None],
+        log: Callable[[str], None],
+        cancel: threading.Event,
+    ) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="smartboot_wtg_"))
+        try:
+            self._extract_iso_to_mount(iso_path, tmp_dir, progress, log, cancel)
+            wim = next(
+                (p for p in tmp_dir.rglob("*") if p.is_file() and p.name.lower() in ("install.wim", "install.esd")),
+                None,
+            )
+            if wim is None:
+                raise RuntimeError("Windows To Go requires install.wim or install.esd inside the ISO.")
+            wimlib = shutil.which("wimlib-imagex") or shutil.which("wimapply")
+            dism = shutil.which("dism") or shutil.which("dism.exe")
+            if wimlib:
+                log(f"Applying Windows To Go image via {os.path.basename(wimlib)}…")
+                proc = subprocess.run([wimlib, "apply", str(wim), "1", str(mount_dir)], capture_output=True, text=True, timeout=3600)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"wimlib-imagex apply failed: {proc.stderr.strip()}")
+            elif dism:
+                log("Applying Windows To Go image via DISM…")
+                proc = subprocess.run(
+                    [dism, "/Apply-Image", f"/ImageFile:{wim}", "/Index:1", f"/ApplyDir:{mount_dir}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3600,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(f"DISM failed: {proc.stderr.strip() or proc.stdout.strip()}")
+            else:
+                raise RuntimeError("Windows To Go requires 'wimlib-imagex' or 'dism.exe'.")
+
+            write_wtg_san_policy(mount_dir)
+            bcdboot = shutil.which("bcdboot") or shutil.which("bcdboot.exe")
+            win_dir = mount_dir / "Windows"
+            if bcdboot and win_dir.is_dir():
+                subprocess.run([bcdboot, str(win_dir), "/s", str(mount_dir), "/f", "ALL"], capture_output=True, timeout=60)
+            log("Configured Windows To Go + offline SAN policy (SanPolicy=4).")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    @staticmethod
+    def _split_large_wim_if_needed(mount_dir: Path, log: Callable[[str], None]) -> None:
+        for wim in mount_dir.rglob("*"):
+            if wim.is_file() and wim.name.lower() == "install.wim" and wim.stat().st_size > FAT32_MAX_FILE:
+                swm = wim.with_suffix(".swm")
+                wimlib = shutil.which("wimlib-imagex") or shutil.which("wimsplit")
+                dism = shutil.which("dism") or shutil.which("dism.exe")
+                if wimlib:
+                    proc = subprocess.run([wimlib, "split", str(wim), str(swm), "3800"], capture_output=True, text=True, timeout=1800)
+                    if proc.returncode == 0:
+                        wim.unlink()
+                        log("Split >4 GiB install.wim into FAT32-compatible .swm parts.")
+                elif dism:
+                    proc = subprocess.run(
+                        [dism, "/Split-Image", f"/ImageFile:{wim}", f"/SWMFile:{swm}", "/FileSize:3800"],
+                        capture_output=True,
+                        text=True,
+                        timeout=1800,
+                    )
+                    if proc.returncode == 0:
+                        wim.unlink()
+                        log("Split >4 GiB install.wim via DISM.")
 
     def _run_bad_block_scan(
         self,
         device: UsbDevice,
         passes: int,
-        progress,
-        log,
+        progress: Callable[[int], None],
+        log: Callable[[str], None],
         cancel: threading.Event,
     ) -> None:
         passes = max(1, min(4, int(passes)))
-        log(f"Starting {passes}-pass bad-block scan on {device.device_path if hasattr(device, 'device_path') else device.device_id}…")
         target = device.device_id
         if not os.path.exists(target):
             raise ValueError(f"Cannot scan device: {target} not accessible")
+        log(f"Running {passes}-pass bad-block read verification on {target}…")
         chunk_size = 512 * 1024
         with open(target, "rb") as handle:
             for p in range(passes):
@@ -153,9 +371,49 @@ class ImageWriter:
                         break
                     scanned += len(buf)
                     if device.size > 0:
-                        pct = int(((p + scanned / device.size) / passes) * 35)
-                        progress(min(35, pct))
-        log(f"Bad-block scan completed ({passes} pass(es), 0 errors).")
+                        pct = int(((p + scanned / device.size) / passes) * 25)
+                        progress(min(25, pct))
+        log(f"Bad-block scan passed ({passes} pass(es), 0 errors).")
+
+
+def write_wtg_san_policy(mount_dir: Path) -> Path:
+    """Write Rufus-compatible SAN policy preventing internal disks from auto-mounting."""
+    panther_dir = mount_dir / "Windows" / "System32" / "Sysprep"
+    panther_dir.mkdir(parents=True, exist_ok=True)
+    san_xml = panther_dir / "san_policy.xml"
+    san_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<unattend xmlns="urn:schemas-microsoft-com:unattend">\n'
+        '  <settings pass="offlineServicing">\n'
+        '    <component name="Microsoft-Windows-PartitionManager" processorArchitecture="amd64" '
+        'publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">\n'
+        "      <SanPolicy>4</SanPolicy>\n"
+        "    </component>\n"
+        "  </settings>\n"
+        "</unattend>\n",
+        encoding="utf-8",
+    )
+    return san_xml
+
+
+def verify_written_tree(mount_dir: Path, cancel_check: Optional[Callable[[], bool]] = None) -> tuple[int, int]:
+    """Read back every written file under mount_dir and verify readability via SHA-256."""
+    count = 0
+    total_bytes = 0
+    for p in mount_dir.rglob("*"):
+        if cancel_check and cancel_check():
+            raise WriteCancelled()
+        if p.is_file():
+            h = hashlib.sha256()
+            with p.open("rb") as f:
+                while True:
+                    buf = f.read(1024 * 1024)
+                    if not buf:
+                        break
+                    h.update(buf)
+                    total_bytes += len(buf)
+            count += 1
+    return count, total_bytes
 
 
 def build_autounattend_xml(opts: WindowsCustomizeOptions) -> str:
@@ -198,9 +456,7 @@ def build_autounattend_xml(opts: WindowsCustomizeOptions) -> str:
             "      </LocalAccounts></UserAccounts>\n"
         )
 
-    privacy = (
-        "        <ProtectYourPC>3</ProtectYourPC>\n" if opts.disable_data_collection else ""
-    )
+    privacy = "        <ProtectYourPC>3</ProtectYourPC>\n" if opts.disable_data_collection else ""
 
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'

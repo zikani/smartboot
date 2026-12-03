@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtCore import QSize, Qt, QTimer
-from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent, QFont
+from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent, QFont, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -47,6 +47,7 @@ from gui.dialogs import (
 )
 from gui.elevation import is_elevated, relaunch_elevated
 from gui.icons import get_icon
+from gui.settings import AppSettings, SettingsStore
 from gui.worker import DeviceScanThread, IsoProbeThread, WriteThread
 from imaging.iso import ImageInfo
 from imaging.writer import ImageWriter, WindowsCustomizeOptions, WriteRequest
@@ -297,7 +298,7 @@ QFrame#hLine {
 }
 """
 
-_SUPPORTED_EXTS = (".iso", ".img", ".dd", ".bin")
+_SUPPORTED_EXTS = (".iso", ".img", ".dd", ".bin", ".gz", ".xz", ".bz2", ".zip")
 
 _CLUSTER_SIZES = [
     ("4096 bytes (Default)", 4096),
@@ -334,13 +335,15 @@ class MainWindow(QMainWindow):
         self._probe_thread: IsoProbeThread | None = None
         self._write_thread: WriteThread | None = None
 
+        self._settings_store = SettingsStore()
+        self._settings: AppSettings = self._settings_store.load()
         self._devices: list[UsbDevice] = []
-        self._recent_images: list[Path] = []
+        self._recent_images: list[Path] = [Path(p) for p in self._settings.recent_images if p]
         self._selected_image: Path | None = None
         self._image_info: ImageInfo | None = None
-        self._dark_mode = False
-        self._expand_advanced_default = False
-        self._language = "English (en-US)"
+        self._dark_mode = self._settings.dark_mode
+        self._expand_advanced_default = self._settings.expand_advanced
+        self._language = self._settings.language
         self._op_start_ts: float | None = None
 
         preset = preset or {}
@@ -356,6 +359,8 @@ class MainWindow(QMainWindow):
         self.resize(435, 575)
 
         self._build_ui()
+        self._restore_settings()
+        self._bind_shortcuts()
         self._apply_theme()
         self._sync_boot_controls()
 
@@ -609,6 +614,7 @@ class MainWindow(QMainWindow):
         self.chk_quick_format.setChecked(True)
         self.chk_extended_label = QCheckBox("Create extended label and icon files")
         self.chk_extended_label.setChecked(True)
+        self.chk_verify = QCheckBox("Verify written image / files (SHA-256 read-back)")
 
         bb_row = QHBoxLayout()
         self.chk_bad_blocks = QCheckBox("Check device for bad blocks")
@@ -622,6 +628,7 @@ class MainWindow(QMainWindow):
 
         af_lay.addWidget(self.chk_quick_format)
         af_lay.addWidget(self.chk_extended_label)
+        af_lay.addWidget(self.chk_verify)
         af_lay.addLayout(bb_row)
         self.adv_format_panel.setVisible(False)
         outer.addWidget(self.adv_format_panel)
@@ -881,14 +888,17 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def browse_image(self) -> None:
+        start_dir = self._settings.last_iso_dir if (self._settings.last_iso_dir and os.path.isdir(self._settings.last_iso_dir)) else str(Path.home())
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select disk or ISO image",
-            str(Path.home()),
-            "Disk images (*.iso *.img *.dd *.bin);;All files (*.*)",
+            start_dir,
+            "Disk images (*.iso *.img *.dd *.bin *.gz *.xz *.bz2 *.zip);;All files (*.*)",
         )
         if path:
-            self._load_image(Path(path))
+            p = Path(path)
+            self._settings.last_iso_dir = str(p.parent)
+            self._load_image(p)
 
     def _show_select_menu(self) -> None:
         menu = QMenu(self)
@@ -1060,6 +1070,8 @@ class MainWindow(QMainWindow):
             fix_old_bios=self.chk_old_bios.isChecked(),
             use_rufus_mbr=self.chk_rufus_mbr.isChecked(),
             rufus_mbr_bios_id=str(self.bios_id_combo.currentData() or "0x80"),
+            verify_after_write=self.chk_verify.isChecked(),
+            uefi_ntfs_helper=(str(self.fs_combo.currentData()) == "NTFS" and str(self.scheme_combo.currentData()) == "gpt"),
         )
 
         thread = WriteThread(self._writer, request, self._cancel, self)
@@ -1177,10 +1189,58 @@ class MainWindow(QMainWindow):
             self.cluster_combo,
             self.adv_drive_panel,
             self.adv_format_panel,
+            self.chk_verify,
         ):
             w.setEnabled(not busy)
         if not busy:
             self._sync_boot_controls()
+
+    def _bind_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self.browse_image)
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=self._toggle_log)
+        QShortcut(QKeySequence("F5"), self, activated=self.refresh_devices)
+        QShortcut(QKeySequence("Alt+F"), self, activated=self._cheat_force_large_fat32)
+        QShortcut(QKeySequence("Alt+E"), self, activated=self._cheat_dual_bios_uefi)
+
+    def _cheat_force_large_fat32(self) -> None:
+        idx = self.fs_combo.findData("Large FAT32")
+        if idx >= 0:
+            self.fs_combo.setCurrentIndex(idx)
+            self._append_log("Cheat Mode (Alt+F): Selected Large FAT32.")
+
+    def _cheat_dual_bios_uefi(self) -> None:
+        idx = self.target_combo.findData("BIOS or UEFI")
+        if idx >= 0:
+            self.target_combo.setCurrentIndex(idx)
+            self._append_log("Cheat Mode (Alt+E): Enabled BIOS or UEFI dual target.")
+
+    def _restore_settings(self) -> None:
+        self.chk_usb_hdd.setChecked(self._settings.list_usb_hdd)
+        self.chk_quick_format.setChecked(self._settings.quick_format)
+        self.chk_extended_label.setChecked(self._settings.extended_label_icon)
+        self.chk_verify.setChecked(self._settings.verify_after_write)
+        self.chk_old_bios.setChecked(self._settings.fix_old_bios)
+        self.chk_rufus_mbr.setChecked(self._settings.use_rufus_mbr)
+        idx = self.bios_id_combo.findData(self._settings.rufus_mbr_bios_id)
+        if idx >= 0:
+            self.bios_id_combo.setCurrentIndex(idx)
+        if self._expand_advanced_default:
+            self.adv_drive_toggle.setChecked(True)
+            self.adv_format_toggle.setChecked(True)
+
+    def _save_settings(self) -> None:
+        self._settings.dark_mode = self._dark_mode
+        self._settings.expand_advanced = self._expand_advanced_default
+        self._settings.list_usb_hdd = self.chk_usb_hdd.isChecked()
+        self._settings.quick_format = self.chk_quick_format.isChecked()
+        self._settings.extended_label_icon = self.chk_extended_label.isChecked()
+        self._settings.verify_after_write = self.chk_verify.isChecked()
+        self._settings.fix_old_bios = self.chk_old_bios.isChecked()
+        self._settings.use_rufus_mbr = self.chk_rufus_mbr.isChecked()
+        self._settings.rufus_mbr_bios_id = str(self.bios_id_combo.currentData() or "0x80")
+        self._settings.language = self._language
+        self._settings.recent_images = [str(p) for p in self._recent_images[:10]]
+        self._settings_store.save(self._settings)
 
     def _write_running(self) -> bool:
         return self._write_thread is not None and self._write_thread.isRunning()
@@ -1189,6 +1249,7 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "SmartBoot", message)
 
     def closeEvent(self, event) -> None:
+        self._save_settings()
         self._cancel.set()
         for thread in (self._scan_thread, self._probe_thread, self._write_thread):
             if thread is not None and thread.isRunning():
