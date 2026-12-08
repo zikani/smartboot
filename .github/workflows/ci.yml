@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -70,9 +70,6 @@ jobs:
           - os: ubuntu-latest
             artifact: SmartBoot-linux-x86_64
             ext: ""
-          - os: macos-latest
-            artifact: SmartBoot-macos-arm64
-            ext: ".app"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -105,17 +102,14 @@ jobs:
         shell: bash
         run: |
           SEP=":"
-          BUNDLE_OPT="--onefile"
           if [ "${{ runner.os }}" = "Windows" ]; then
             SEP=";"
-          elif [ "${{ runner.os }}" = "macOS" ]; then
-            BUNDLE_OPT="--onedir"
           fi
           pyinstaller \
             --noconfirm \
             --clean \
             --windowed \
-            ${BUNDLE_OPT} \
+            --onefile \
             --name SmartBoot \
             --paths src \
             --icon res/icons/smartboot.ico \
@@ -129,8 +123,6 @@ jobs:
           mkdir -p upload
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp dist/SmartBoot.exe upload/${{ matrix.artifact }}.exe
-          elif [ "${{ runner.os }}" = "macOS" ]; then
-            ditto -c -k --sequesterRsrc --keepParent dist/SmartBoot.app upload/${{ matrix.artifact }}.zip
           else
             chmod +x dist/SmartBoot
             tar -C dist -czf upload/${{ matrix.artifact }}.tar.gz SmartBoot
