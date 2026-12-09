@@ -1,136 +1,108 @@
-# SmartBoot — Audit Fix Plan
+# SmartBoot — Deep Source Audit & Remediation
 
-**Audit baseline:** `main` at `14c82fc0b19c60fc0209799f06e49e0aad64addb` (8 Dec 2026)  
-**Document status:** Safety-critical remediation plan.  
-**Scope:** Target-device protection, raw writing, Linux formatting, subprocess cancellation, verification and packaging.
+**Audit scope:** Destructive write path, target-device protection, Linux raw backend, Linux partition/format command sequence, cancellation, verification and bootloader installation.  
+**Safety:** No real USB or system disk was written. All proposed regression tests must use fake device backends, command mocks and temporary image files.
 
-## Executive summary
+## Source evidence reviewed
 
-The latest Windows and Ubuntu test jobs passed, but both packaging jobs failed. The previously retrieved packaging logs identified a PyInstaller hook import failure involving the `usb` module. The most important product risk is the system-disk protection strategy: hard-coded device names are not sufficient to identify the disk containing the running operating system.
+| File | Blob SHA | Lines | Reviewed areas |
+|---|---|---:|---|
+| `src/imaging/writer.py` | `823bb4f8e27d71f46451dc49c7167c48f4c33a15` | 621 | write orchestration, raw DD, bad-block scan, zero wipe, verification, system-disk guard |
+| `src/imaging/device.py` | `3f8b1ed08414d2f443c02ac071c1be12a497fdde` | 472 | Linux/macOS/Windows raw device backends and open/close paths |
+| `src/imaging/formatter.py` | `a68a0ca32a25e70c2755f8f1328c1074473020cd` | 529 | Linux partition table and format subprocess sequence |
+| `src/bootloader/installer.py` | current source fetched | — | bootloader install command path (partial review) |
+| `src/usb/devices.py` | current source fetched | — | device enumeration and identity metadata (partial review) |
+| `src/gui/worker.py` | current source fetched | — | QThread cancellation event wiring (partial review) |
+| `tests/test_smartboot.py` | current source fetched | — | system-disk guard test and write-path feature tests |
 
-Do not expand destructive disk-writing features until target identification and command-result handling are corrected.
+## Confirmed findings
 
-## Findings and remediation
+### SB-01 — System-disk protection relies on three hard-coded device names
+**Severity: Critical**  
+**Locations:** `src/imaging/writer.py:79–82, 617–620`; `src/imaging/device.py:51–63`; `src/imaging/formatter.py:203–207`
 
-### SB-01 — System-disk protection relies on hard-coded device names
+The top-level write path calls `_refuse_system_disk()` at writer.py 79–82. That helper rejects only paths ending in `physicaldrive0`, exactly `/dev/sda`, or exactly `/dev/disk0` (617–620). The Linux raw backend separately blocks only `/dev/sda` (device.py 54–59); Linux formatting also blocks only `/dev/sda` (formatter.py 203–207).
 
-**Severity:** Critical  
-**Primary files:** `src/imaging/writer.py`, `src/imaging/device.py`, `src/usb/devices.py`  
-**Evidence:** The inspected protection logic recognises a small fixed set of identifiers such as `/dev/sda`, `/dev/disk0` and `PhysicalDrive0`.
+**Impact:** A host's system disk can be `/dev/nvme0n1`, `/dev/mmcblk0`, `/dev/vda`, a different `/dev/sdX`, or a non-zero Windows PhysicalDrive. Name matching does not establish whether the selected device contains the running OS, bootloader or EFI partition. This is a destructive safety boundary, not a cosmetic limitation.
 
-**Risk:** System disks can have other names, including NVMe, MMC, secondary-numbered physical drives and platform-specific device paths. A fixed-name check can fail to recognise the active system disk.
+**Required fix:** Resolve mounted OS root, boot and EFI volumes to canonical parent-device identities on each OS. Resolve the selected device to the same identity model. Refuse unresolved, ambiguous, removable/system-overlap or changing targets. Revalidate immediately before destructive open and before each destructive phase.
 
-**Fix**
-1. Build a platform-specific system/boot-device resolver.
-2. Resolve the OS root, boot, EFI and critical mounted volumes to their parent physical devices.
-3. Resolve the selected target to a canonical device identity.
-4. Compare identities, not just display names or path suffixes.
-5. Revalidate immediately before opening the device for writing.
-6. Refuse ambiguous, unresolved or changing device identities.
-7. Keep removable-device detection separate from system-device protection.
+**Required tests:** Parameterize NVMe, MMC, SATA, virtio, non-zero PhysicalDrive and macOS system-disk fixtures. Mock mount/device topology and assert all system-disk aliases are rejected before unmount, wipefs, open, formatter or DD calls.
 
-**Acceptance tests**
-- Linux fixtures for SATA, NVMe, MMC, USB and multi-disk root layouts.
-- Windows fixtures for system volume on non-zero physical disk numbers.
-- macOS fixtures if macOS support is retained.
-- Device replacement/path-change between selection and write is rejected.
-- Unknown system-device resolution fails closed.
+### SB-02 — Linux raw open wipes filesystem signatures before validating open success
+**Severity: Critical**  
+**Locations:** `src/imaging/device.py:51–73`
 
-### SB-02 — Destructive command return codes are not checked consistently
+After path-pattern and existence checks, LinuxDeviceBackend unmounts partitions and invokes `wipefs -a` at lines 61–63. The subprocess return code is not checked. Only afterwards does it attempt `os.open(..., O_RDWR)` at 65–67.
 
-**Severity:** Critical  
-**Primary files:** `src/imaging/formatter.py`, `src/imaging/device.py`  
-**Evidence:** Several inspected Linux commands, including `wipefs`, some `parted` partition/flag operations and `partprobe`, are invoked without consistently validating their exit status. The raw-device path also invokes `wipefs -a` without checking its result.
+**Impact:** The backend may erase filesystem signatures even if the subsequent raw open fails, and it can continue after wipefs itself reports an error. A failed setup is therefore not guaranteed to leave the target untouched.
 
-**Risk:** A later formatting step may run against a stale or partially modified partition layout. The UI can report success despite a failed preparatory operation.
+**Required fix:** Move all non-destructive capability checks and successful exclusive-open validation ahead of any destructive command. Hold a stable handle and validate the device identity/geometry through that handle. Check every destructive command result and abort immediately on failure.
 
-**Fix**
-1. Centralise command execution in a helper that checks exit status, captures bounded output and enforces timeouts.
-2. Mark every command as read-only or destructive.
-3. Stop immediately on failed destructive prerequisites.
-4. Re-read the partition table after changes and verify the expected layout.
-5. Return structured partial-failure details; never report full success if any required step failed.
-6. Avoid shell-string construction; pass argument arrays.
+**Required tests:** Mock wipefs success/failure, permission denial and open failure; assert no destructive command runs before all preflight checks and failed commands never proceed to writes.
 
-**Acceptance tests**
-- Inject failure at every command boundary.
-- Assert no subsequent destructive command runs after a prerequisite fails.
-- Verify error output is surfaced without leaking sensitive paths unnecessarily.
-- Confirm the final result cannot be success after a failed required command.
+### SB-03 — Linux formatter ignores failures in destructive prerequisites and partition creation
+**Severity: Critical**  
+**Locations:** `src/imaging/formatter.py:220–227, 255–267`
 
-### SB-03 — Cancellation does not interrupt every blocking subprocess
+The formatter ignores return codes for `wipefs`, optional `dd` zeroing, both persistence `mkpart` calls, standard `mkpart`, optional tail partition creation, partition flag setting and `partprobe`. Only `parted mklabel` is checked at 232–234. Execution continues to partition path construction and mkfs at 270–274.
 
-**Severity:** High  
-**Primary files:** `src/imaging/writer.py`, `src/imaging/formatter.py`, GUI worker/elevation code  
-**Evidence:** Some operations use blocking subprocess calls while cancellation is checked outside the running child process.
+**Impact:** A failed partition creation or table refresh can be followed by formatting a stale or wrong partition node. The final result may not reflect the actual on-disk layout. This is especially dangerous after a destructive label wipe.
 
-**Fix**
-1. Track child process handles for every long-running operation.
-2. Use bounded `Popen` supervision rather than uninterruptible blocking calls where cancellation is required.
-3. On cancellation, terminate the child, wait for a grace period, then kill if necessary.
-4. Reconcile device state after cancellation; do not assume the operation was rolled back.
-5. Report whether the target may be partially written.
-6. Ensure cleanup runs in `finally` paths.
+**Required fix:** Wrap each command in a checked runner that records argv, exit status and stderr. Stop immediately when a prerequisite fails. Re-read the partition table and verify expected partition numbers, offsets and sizes before mkfs. Report partial destructive failure explicitly; do not claim success.
 
-**Acceptance tests**
-- Cancel during download, extraction, partition creation and image application.
-- Verify child processes exit and the worker reports cancelled/partial accurately.
-- Verify the UI remains responsive.
-- Verify cancellation never produces a false success result.
+**Required tests:** Fail each command independently and assert later commands are not executed. Validate the actual partition map before formatting. Include short timeout and missing executable cases.
 
-### SB-04 — Tree verification does not establish equality with the source
+### SB-04 — Bad-block scan performs full-device pattern writes and does not restore original data
+**Severity: High (destructive behaviour must be explicit)**  
+**Location:** `src/imaging/writer.py:364–455`
 
-**Severity:** High  
-**Primary file:** `src/imaging/writer.py` — `verify_written_tree()`  
-**Evidence:** The inspected tree verification reads destination files and computes hashes, but does not compare each destination hash with an authoritative source hash or manifest.
+The scan opens the selected device read/write where possible (382–384), iterates from offset zero through the reported device size (393–404), writes repeated test patterns (407 onward), flushes and reads them back. There is no backup or restoration of original sectors.
 
-**Fix**
-1. Build a source manifest before writing, containing relative path, size and SHA-256.
-2. Verify destination file path, size and SHA-256 against that manifest.
-3. Reject missing, extra or modified files according to the chosen copy policy.
-4. Keep raw byte-for-byte verification as a separate, stronger mode.
-5. Clearly distinguish read-back verification from source-equivalence verification.
+**Impact:** The “bad-block check” is not a read-only health scan. It overwrites existing data across the target device. Cancellation or an I/O failure can leave the device partially overwritten. This may be acceptable only as an explicitly destructive full-device test, never as a harmless preflight checkbox.
 
-**Acceptance tests**
-- Alter, omit and add destination files; verification must fail.
-- Test large files and interrupted reads.
-- Verify symlink and path traversal handling.
+**Required fix:** Rename and label it as destructive write test; require a separate explicit confirmation immediately before execution; explain that all target data will be destroyed. Prefer a non-destructive read-only scan by default. If destructive mode is retained, never promise restoration and report exact completed range on cancellation/failure.
 
-### SB-05 — PyInstaller packaging fails on both supported CI platforms
+**Required tests:** Assert default scan never writes. Destructive scan requires an explicit capability/confirmation token; cancellation reports the exact last completed offset.
 
-**Severity:** High  
-**Evidence:** Latest test jobs pass on Windows and Ubuntu, but both packaging jobs fail at “Package SmartBoot executable”. The previously retrieved logs identify `ImportErrorWhenRunningHook` for `__PyInstaller_hooks_0_usb` from the contributed `hook-usb.py`.
+### SB-05 — Raw zeroing treats short writes as success
+**Severity: High**  
+**Location:** `src/imaging/writer.py:478–504`
 
-**Fix**
-1. Reproduce packaging in a clean environment matching CI.
-2. Inspect PyInstaller, pyinstaller-hooks-contrib and usb dependency versions.
-3. Decide whether the hook is needed; if not, exclude the unnecessary hook/module safely.
-4. If needed, pin compatible versions and include the required hidden imports/data.
-5. Test the frozen executable on clean Windows and Ubuntu runners.
-6. Do not mark release as successful until the packaged binary starts and performs a non-destructive device-discovery smoke test.
+`zero_mbr_gpt_sectors()` issues one `os.write` for the first MiB and one for the tail region (493–498), without checking that the returned byte count equals the requested length. It then logs “Zeroed” and returns True (501–503).
 
-**Acceptance tests**
-- Both packaging jobs produce artifacts.
-- Frozen application starts on clean runners.
-- USB discovery works in the packaged application.
-- Release artifact checksums and metadata are generated consistently.
+**Impact:** A short write can leave part of the partition metadata intact while the caller is told the wipe succeeded.
 
-## Implementation order
+**Required fix:** Use a write-all loop; verify every byte range, fsync, and read back the affected ranges. Return failure if any byte count is short.
 
-1. **P0:** SB-01 system-device identification and fail-closed behaviour.
-2. **P0:** SB-02 checked destructive command execution.
-3. **P1:** SB-03 subprocess cancellation and truthful partial-state reporting.
-4. **P1:** SB-05 packaging repair.
-5. **P2:** SB-04 source-to-destination verification.
+**Required tests:** Inject short writes and partial failures; assert no success log/result is emitted.
 
-## Release gate
+### SB-06 — File-tree verification proves readability, not equality with the source
+**Severity: Medium**  
+**Location:** `src/imaging/writer.py:458–475`
 
-- [ ] System disk cannot be selected through normal destructive workflow.
-- [ ] Ambiguous target identity fails closed.
-- [ ] Every required destructive command checks its exit code.
-- [ ] Cancellation and partial-write states are explicit.
-- [ ] Tests pass on supported platforms.
-- [ ] Windows and Linux frozen builds pass smoke tests.
-- [ ] Documentation matches actual platform support; macOS must not be advertised unless tested and packaged.
+`verify_written_tree()` computes SHA-256 over each destination file and counts bytes, but does not compare those digests to an authoritative source manifest or source files.
 
-**Audit limitation:** No physical USB device was written during this audit. The plan is based on source inspection and CI evidence, not hardware validation.
+**Impact:** It proves the destination files can be read, not that extraction copied the correct content. The UI wording must not imply source-to-target integrity verification.
+
+**Required fix:** Compare destination hashes against hashes computed from the source ISO's extracted entries or a trusted manifest. Keep raw DD verification as a separate byte-for-byte mode.
+
+**Required tests:** Corrupt one destination file after extraction and assert verification fails against source hashes.
+
+## Additional risks requiring targeted tests
+
+- `_extract_iso_to_mount()` and Windows To Go use long-running `subprocess.run()` calls. The cancellation event is checked before/after those calls, not while they run; user cancellation can be delayed up to the subprocess timeout.
+- The Windows To Go `bcdboot` invocation must have its return code checked before logging successful configuration.
+- Unmount helpers should report failures rather than silently proceeding when a mounted target remains busy.
+
+## Priority
+
+1. P0: SB-01 canonical system-disk identity.
+2. P0: SB-02 and SB-03 no destructive work after failed preflight/command.
+3. P1: SB-04 destructive bad-block test semantics.
+4. P1: SB-05 exact write handling.
+5. P2: SB-06 source-to-target verification.
+
+## Audit limitations
+
+This report traces the core destructive write path and cited backend/formatter sections. It does not claim every bootloader, GUI, downloader, resource-packaging or platform helper has been line-reviewed. Do not enable real-device writes on the strength of this report alone; complete the per-platform target-resolution and command-failure test matrix first.
