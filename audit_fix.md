@@ -143,3 +143,21 @@ The dependency-bootstrap HTTP server binds to `0.0.0.0` (line 73). The preview r
 SB-01 through SB-06 remain open until the device-protection, subprocess return-code, bad-block test semantics, short-write handling and source-to-target verification requirements in this report are implemented and covered by tests. The unchanged imaging blobs are evidence that the GUI/localization commit did not address those paths.
 
 **Validation boundary:** This was a source review of the changed preview-server paths and current file-hash reconciliation. No public server was probed, no physical USB device was written, and no test suite was run as part of this documentation update.
+
+
+## Update — pushed commit review (9 Dec 2026, second pass)
+
+**Commit reviewed:** `695383991753e43dad80d57bf758d10ee720c720` — `build: add PyInstaller hook override for local usb package`.
+
+### Change review
+
+- Adds `packaging/hooks/hook-usb.py` with `hiddenimports = ["usb.devices"]` to prevent the upstream PyInstaller USB hook from importing external `pyusb` when this project uses its own `src/usb` package.
+- Both CI and release PyInstaller invocations now pass `--additional-hooks-dir packaging/hooks`. The change is consistently applied to both workflows.
+
+### Remaining verification items (not confirmed defects)
+
+- Build each supported OS artifact and inspect the PyInstaller analysis/warnings to confirm the local `usb` package wins hook resolution and `usb.devices` is bundled from `src/usb`, not an installed third-party package.
+- Launch the frozen binary in a clean environment and exercise USB device enumeration and the code paths that dynamically import USB backends. A successful PyInstaller build alone does not prove runtime imports work.
+- Add a packaging regression test that inspects the frozen bundle or runs a smoke-test executable. Confirm hook behavior on Windows, Linux and macOS, including the workflow's onefile/onedir differences.
+
+**Disposition:** The hook override is a plausible targeted packaging fix, but runtime correctness is not yet established by source inspection alone. The commit does not remediate SB-01 through SB-06 or the previously documented preview-server risk. No build or physical-device test was run as part of this static review.
