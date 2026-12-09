@@ -275,13 +275,22 @@ class TestSmartBootFeatures(unittest.TestCase):
 
     def test_system_disk_always_refused(self) -> None:
         writer = ImageWriter(BootloaderInstaller(ROOT))
-        for sys_dev in ("/dev/sda", r"\\.\PhysicalDrive0", "/dev/disk0"):
+        cases = (
+            ("/dev/sda", [("/dev/sda1", "/")]),
+            ("/dev/sda", []),
+            (r"\\.\PhysicalDrive0", []),
+            ("/dev/disk0", []),
+        )
+        for sys_dev, proc_mounts in cases:
             req = WriteRequest(
                 image=Path(__file__),
                 device=UsbDevice(sys_dev, "System", 256 * 1024**3),
                 scheme="mbr",
             )
-            with self.assertRaises(ValueError):
+            with (
+                mock.patch("imaging.safety._read_proc_mounts", return_value=proc_mounts),
+                self.assertRaises(ValueError),
+            ):
                 writer.run(req, lambda _: None, lambda _: None, threading.Event())
 
     def test_settings_store_roundtrip(self) -> None:
