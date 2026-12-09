@@ -63,12 +63,12 @@ You can also trigger a release build manually from **Actions -> SmartBoot Build 
   - *Verify written image / files (SHA-256 read-back)*
   - *Check device for bad blocks* (`1` to `4` passes of `0x00`, `0xFF`, `0x55`, `0xAA` write-read-verify checks)
 
-### Customization, Bundled Resources & Localization
+### Customization & Bundled Resources
 - **ISOHybrid Mode Prompt**: Choose between *ISO Image mode (Recommended)* and *DD Image mode* for hybrid images.
 - **Windows User Experience (WUE)**: Generate `autounattend.xml` and `SmartBoot_InPlace_Upgrade.cmd` (`res/setup/in_place_bypass.cmd`) to bypass 4GB+ RAM / Secure Boot / TPM 2.0 checks, bypass online Microsoft account requirements, pre-create a local Administrator account, skip privacy prompts, and disable automatic BitLocker encryption.
 - **Windows To Go & WIM Splitting**: Apply `install.wim` / `install.esd` with `wimlib-imagex` or `DISM` and offline SAN policy (`SanPolicy=4`), or automatically split >4 GiB `install.wim` files for FAT32 targets.
 - **Resource Bundle & Portable INI**: Dual loose `res/` and packed `res/smartboot.res` loading verified against `res/manifest.json` SHA-256 digests, plus portable `smartboot.ini` overrides.
-- **Live Log, Settings & Localization**: Full UI & dialog translations (`en-US`, `de-DE`, `fr-FR`, `es-ES`), Light/Dark themes, Live Log viewer (Save, Copy, Clear), and persistent JSON settings (`settings.json`).
+- **Live Log & Settings**: Light/Dark themes, Live Log viewer (Save, Copy, Clear), and persistent JSON settings (`settings.json`).
 
 ---
 
@@ -134,19 +134,19 @@ src/
 ├── bootloader/installer.py   # Cross-platform LBA MBR, PE32+ EFI check, FreeDOS, Syslinux, GRUB2
 ├── gui/
 │   ├── main_window.py        # SmartBoot compact PyQt6 UI & workflow orchestration
-│   ├── dialogs.py            # Localized Checksums, WriteMode, WUE, Log, Settings, About dialogs
+│   ├── dialogs.py            # Checksums, WriteMode, WUE, Downloader, Log, Settings, About dialogs
 │   ├── icons.py              # Vector SVG icon renderer
 │   ├── settings.py           # JSON preferences + portable smartboot.ini support
 │   ├── elevation.py          # Windows UAC relaunch helper
-│   └── worker.py             # QThread workers (scan, probe, hash, write)
+│   └── worker.py             # QThread workers (scan, probe, hash, write, download)
 ├── imaging/
 │   ├── iso.py                # ISO9660/Joliet parser, pure-Python extractor & multi-hash engine
-│   ├── compressed.py         # Streaming .gz/.xz/.bz2/.zip reader
+│   ├── compressed.py         # Streaming .gz/.xz/.bz2/.zst/.zip/.vhd reader & VHD footer
 │   ├── device.py             # Windows, Linux, and macOS raw block backends + lock detection
 │   ├── formatter.py          # Multi-partition formatting, persistence, UEFI:NTFS, autorun.inf
 │   └── writer.py             # DD/ISO pipeline, WTG, WIM split, autounattend.xml, bad-block scan
 └── usb/devices.py            # Cross-platform real USB hardware enumeration
-res/                          # Deterministic binary builders, smartboot.res, manifest.json & locales
+res/                          # Deterministic binary builders, smartboot.res & manifest.json
 docs/                         # Detailed Architecture, Usage, Development & FAQ guides
 tests/                        # Automated unit test suite
 ```

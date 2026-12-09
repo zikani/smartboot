@@ -47,10 +47,9 @@ from usb.devices import format_size
 class ChecksumDialog(QDialog):
     """SmartBoot Checksums window computing MD5, SHA1, SHA256, and SHA512."""
 
-    def __init__(self, image_path: Path, parent=None, loc: Optional[dict[str, str]] = None) -> None:
+    def __init__(self, image_path: Path, parent=None) -> None:
         super().__init__(parent)
-        L = loc or {}
-        self.setWindowTitle(L.get("dlg_checksums_title", "Checksums"))
+        self.setWindowTitle("Checksums")
         self.setMinimumWidth(540)
         self._path = image_path
         self._thread: Optional[ChecksumThread] = None
@@ -81,7 +80,7 @@ class ChecksumDialog(QDialog):
             edit = QLineEdit()
             edit.setReadOnly(True)
             edit.setFont(mono)
-            copy_btn = QPushButton(L.get("dlg_copy", "Copy"))
+            copy_btn = QPushButton("Copy")
             copy_btn.setFixedWidth(72)
             copy_btn.clicked.connect(lambda _, e=edit: self._copy(e.text()))
             row.addWidget(edit)
@@ -91,7 +90,7 @@ class ChecksumDialog(QDialog):
 
         layout.addLayout(form)
 
-        verify_box = QGroupBox(L.get("dlg_checksums_verify", "Verify against expected checksum"))
+        verify_box = QGroupBox("Verify against expected checksum")
         v_layout = QVBoxLayout(verify_box)
         self._expected = QLineEdit()
         self._expected.setFont(mono)
@@ -165,10 +164,9 @@ class ChecksumDialog(QDialog):
 class WriteModeDialog(QDialog):
     """ISOHybrid prompt: ISO Image mode vs DD Image mode."""
 
-    def __init__(self, iso_name: str, parent=None, loc: Optional[dict[str, str]] = None) -> None:
+    def __init__(self, iso_name: str, parent=None) -> None:
         super().__init__(parent)
-        L = loc or {}
-        self.setWindowTitle(L.get("dlg_writemode_title", "ISOHybrid image detected"))
+        self.setWindowTitle("ISOHybrid image detected")
         self.setMinimumWidth(420)
 
         layout = QVBoxLayout(self)
@@ -203,27 +201,26 @@ class WriteModeDialog(QDialog):
 class WindowsExperienceDialog(QDialog):
     """SmartBoot Windows User Experience (WUE) customization dialog."""
 
-    def __init__(self, parent=None, loc: Optional[dict[str, str]] = None) -> None:
+    def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        L = loc or {}
-        self.setWindowTitle(L.get("dlg_wue_title", "Windows User Experience"))
+        self.setWindowTitle("Windows User Experience")
         self.setMinimumWidth(440)
 
         layout = QVBoxLayout(self)
-        intro = QLabel(L.get("dlg_wue_intro", "Customize your Windows installation:"))
+        intro = QLabel("Customize your Windows installation:")
         layout.addWidget(intro)
 
-        self._bypass_tpm = QCheckBox(L.get("dlg_wue_tpm", "Remove requirement for 4GB+ RAM, Secure Boot and TPM 2.0"))
-        self._bypass_msa = QCheckBox(L.get("dlg_wue_msa", "Remove requirement for an online Microsoft account"))
-        self._create_local = QCheckBox(L.get("dlg_wue_local", "Create a local account with username:"))
+        self._bypass_tpm = QCheckBox("Remove requirement for 4GB+ RAM, Secure Boot and TPM 2.0")
+        self._bypass_msa = QCheckBox("Remove requirement for an online Microsoft account")
+        self._create_local = QCheckBox("Create a local account with username:")
         self._user_edit = QLineEdit()
         self._user_edit.setPlaceholderText("Admin")
         self._user_edit.setEnabled(False)
         self._create_local.toggled.connect(self._user_edit.setEnabled)
 
-        self._disable_telemetry = QCheckBox(L.get("dlg_wue_telemetry", "Disable data collection (Skip privacy questions)"))
-        self._disable_bitlocker = QCheckBox(L.get("dlg_wue_bitlocker", "Disable BitLocker automatic device encryption"))
-        self._same_region = QCheckBox(L.get("dlg_wue_region", "Set a regional option to the same values as this user's"))
+        self._disable_telemetry = QCheckBox("Disable data collection (Skip privacy questions)")
+        self._disable_bitlocker = QCheckBox("Disable BitLocker automatic device encryption")
+        self._same_region = QCheckBox("Set a regional option to the same values as this user's")
 
         layout.addWidget(self._bypass_tpm)
         layout.addWidget(self._bypass_msa)
@@ -270,10 +267,9 @@ class WindowsExperienceDialog(QDialog):
 class DownloadIsoDialog(QDialog):
     """Streaming HTTP/HTTPS official OS/utility image downloader dialog."""
 
-    def __init__(self, download_dir: Optional[Path] = None, parent=None, loc: Optional[dict[str, str]] = None) -> None:
+    def __init__(self, download_dir: Optional[Path] = None, parent=None) -> None:
         super().__init__(parent)
-        L = loc or {}
-        self.setWindowTitle(L.get("dlg_download_title", "Download ISO Image"))
+        self.setWindowTitle("Download ISO Image")
         self.setMinimumWidth(520)
         self._dir = download_dir or (Path.home() / "Downloads")
         self._thread: Optional[DownloadThread] = None
@@ -314,7 +310,7 @@ class DownloadIsoDialog(QDialog):
         btn_row.addStretch(1)
         self._start_btn = QPushButton("Download")
         self._start_btn.clicked.connect(self._start_download)
-        self._close_btn = QPushButton(L.get("close", "Close"))
+        self._close_btn = QPushButton("Close")
         self._close_btn.clicked.connect(self._on_cancel_or_close)
         btn_row.addWidget(self._start_btn)
         btn_row.addWidget(self._close_btn)
@@ -406,7 +402,7 @@ class DownloadIsoDialog(QDialog):
 class LogDialog(QDialog):
     """Dedicated SmartBoot Live Log window (Save, Copy, Clear, Close)."""
 
-    def __init__(self, parent=None, loc: Optional[dict[str, str]] = None) -> None:
+    def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Log")
         self.resize(600, 380)
@@ -435,17 +431,6 @@ class LogDialog(QDialog):
         row.addStretch()
         row.addWidget(self._close_btn)
         layout.addLayout(row)
-        if loc:
-            self.apply_localization(loc)
-
-    def apply_localization(self, loc: dict[str, str]) -> None:
-        if not loc:
-            return
-        self.setWindowTitle(loc.get("dlg_log_title", "Log"))
-        self._save_btn.setText(loc.get("dlg_log_save", "Save"))
-        self._copy_btn.setText(loc.get("dlg_copy", "Copy"))
-        self._clear_btn.setText(loc.get("dlg_log_clear", "Clear"))
-        self._close_btn.setText(loc.get("close", "Close"))
 
     def append_line(self, text: str) -> None:
         self._edit.appendPlainText(text)
@@ -469,11 +454,9 @@ class SettingsDialog(QDialog):
         dark_mode: bool,
         expand_advanced: bool,
         parent=None,
-        loc: Optional[dict[str, str]] = None,
     ) -> None:
         super().__init__(parent)
-        L = loc or {}
-        self.setWindowTitle(L.get("dlg_settings_title", "Settings"))
+        self.setWindowTitle("Settings")
         self.setMinimumWidth(360)
 
         layout = QVBoxLayout(self)
@@ -483,9 +466,9 @@ class SettingsDialog(QDialog):
         self.theme_combo.addItem("SmartBoot Classic (Light)", False)
         self.theme_combo.addItem("Dark Mode", True)
         self.theme_combo.setCurrentIndex(1 if dark_mode else 0)
-        form.addRow(L.get("dlg_settings_theme", "Appearance:"), self.theme_combo)
+        form.addRow("Appearance:", self.theme_combo)
 
-        self.expand_chk = QCheckBox(L.get("dlg_settings_expand", "Expand advanced panels by default"))
+        self.expand_chk = QCheckBox("Expand advanced panels by default")
         self.expand_chk.setChecked(expand_advanced)
         layout.addLayout(form)
         layout.addWidget(self.expand_chk)
@@ -501,20 +484,18 @@ class SettingsDialog(QDialog):
 class AboutDialog(QDialog):
     """About SmartBoot dialog."""
 
-    def __init__(self, parent=None, loc: Optional[dict[str, str]] = None) -> None:
+    def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        L = loc or {}
-        self.setWindowTitle(L.get("dlg_about_title", "About SmartBoot"))
+        self.setWindowTitle("About SmartBoot")
         self.setFixedWidth(400)
 
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         icon_lbl = QLabel()
         icon_lbl.setPixmap(get_icon("app_logo", 48).pixmap(48, 48))
-        desc = L.get("dlg_about_desc", "Cross-Platform Bootable USB Creator")
         info_lbl = QLabel(
             f"<b>SmartBoot</b><br>"
-            f"{desc}<br><br>"
+            f"Cross-Platform Bootable USB Creator<br><br>"
             f"<small>Platform: {platform.system()} ({platform.machine()})<br>"
             f"Python {sys.version.split()[0]} · PyQt6</small>"
         )

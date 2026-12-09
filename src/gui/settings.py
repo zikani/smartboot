@@ -24,7 +24,6 @@ class AppSettings:
     fix_old_bios: bool = False
     use_smartboot_mbr: bool = True
     smartboot_mbr_bios_id: str = "0x80"
-    language: str = "English (en-US)"
     last_iso_dir: str = ""
     recent_images: List[str] = field(default_factory=list)
 

@@ -53,7 +53,6 @@ from gui.worker import DeviceScanThread, IsoProbeThread, WriteThread
 from imaging.compressed import build_vhd_footer
 from imaging.iso import ImageInfo
 from imaging.writer import ImageWriter, WindowsCustomizeOptions, WriteRequest
-from resources import list_locales, load_locale
 from usb.devices import UsbDevice, format_size
 
 
@@ -349,8 +348,6 @@ class MainWindow(QMainWindow):
         self._image_info: ImageInfo | None = None
         self._dark_mode = self._settings.dark_mode
         self._expand_advanced_default = self._settings.expand_advanced
-        self._language = self._settings.language
-        self._loc: dict[str, str] = load_locale(self._language, self.app_root)
         self._op_start_ts: float | None = None
         self._force_wue = False
         self._force_zero_wipe = False
@@ -696,19 +693,15 @@ class MainWindow(QMainWindow):
         bottom = QHBoxLayout()
         bottom.setSpacing(4)
 
-        self.lang_btn = self._toolbar_btn("Change application language")
-        self.lang_btn.clicked.connect(self._show_language_menu)
-
         self.settings_btn = self._toolbar_btn("Application settings")
         self.settings_btn.clicked.connect(self._open_settings)
 
         self.about_btn = self._toolbar_btn("About SmartBoot")
-        self.about_btn.clicked.connect(lambda: AboutDialog(self, loc=self._loc).exec())
+        self.about_btn.clicked.connect(lambda: AboutDialog(self).exec())
 
         self.log_btn = self._toolbar_btn("Show log")
         self.log_btn.clicked.connect(self._toggle_log)
 
-        bottom.addWidget(self.lang_btn)
         bottom.addWidget(self.settings_btn)
         bottom.addWidget(self.about_btn)
         bottom.addWidget(self.log_btn)
@@ -756,7 +749,6 @@ class MainWindow(QMainWindow):
         self.refresh_button.setIcon(get_icon("refresh", 16, icon_color))
         self.save_vhd_button.setIcon(get_icon("save", 16, icon_color))
         self.checksum_button.setIcon(get_icon("hash", 16, icon_color))
-        self.lang_btn.setIcon(get_icon("globe", 17, icon_color))
         self.settings_btn.setIcon(get_icon("settings", 17, icon_color))
         self.about_btn.setIcon(get_icon("info", 17, icon_color))
         self.log_btn.setIcon(get_icon("log", 17, icon_color))
@@ -767,16 +759,16 @@ class MainWindow(QMainWindow):
 
     def _toggle_adv_drive(self, checked: bool) -> None:
         self.adv_drive_panel.setVisible(checked)
-        key = "hide_adv_drive" if checked else "show_adv_drive"
-        default = "▾  Hide advanced drive properties" if checked else "▸  Show advanced drive properties"
-        self.adv_drive_toggle.setText(self._loc.get(key, default))
+        self.adv_drive_toggle.setText(
+            "▾  Hide advanced drive properties" if checked else "▸  Show advanced drive properties"
+        )
         self._fit_window_height()
 
     def _toggle_adv_format(self, checked: bool) -> None:
         self.adv_format_panel.setVisible(checked)
-        key = "hide_adv_format" if checked else "show_adv_format"
-        default = "▾  Hide advanced format options" if checked else "▸  Show advanced format options"
-        self.adv_format_toggle.setText(self._loc.get(key, default))
+        self.adv_format_toggle.setText(
+            "▾  Hide advanced format options" if checked else "▸  Show advanced format options"
+        )
         self._fit_window_height()
 
     def _fit_window_height(self) -> None:
@@ -864,9 +856,9 @@ class MainWindow(QMainWindow):
         prev_id = self.device_combo.currentData()
         self.device_combo.clear()
         if not self._devices:
-            self.device_combo.addItem(self._loc.get("no_usb_drive", "No USB drive detected"), None)
+            self.device_combo.addItem("No USB drive detected", None)
             self.save_vhd_button.setEnabled(False)
-            self._set_status(self._loc.get("ready", "READY"))
+            self._set_status("READY")
             return
         for dev in self._devices:
             self.device_combo.addItem(dev.label(), dev.device_id)
@@ -970,7 +962,7 @@ class MainWindow(QMainWindow):
 
     def _open_download_dialog(self) -> None:
         start_dir = Path(self._settings.last_iso_dir) if (self._settings.last_iso_dir and os.path.isdir(self._settings.last_iso_dir)) else None
-        dlg = DownloadIsoDialog(download_dir=start_dir, parent=self, loc=self._loc)
+        dlg = DownloadIsoDialog(download_dir=start_dir, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.downloaded_path is not None:
             self._settings.last_iso_dir = str(dlg.downloaded_path.parent)
             self._load_image(dlg.downloaded_path)
@@ -1031,7 +1023,7 @@ class MainWindow(QMainWindow):
     def _open_checksums(self) -> None:
         if self._selected_image is None:
             return
-        ChecksumDialog(self._selected_image, self, loc=self._loc).exec()
+        ChecksumDialog(self._selected_image, self).exec()
 
     # ------------------------------------------------------------------
     # Start / Cancel / Write orchestration
@@ -1072,14 +1064,14 @@ class MainWindow(QMainWindow):
 
         write_mode = "iso"
         if boot_sel == "iso" and self._image_info and self._image_info.is_hybrid:
-            dlg = WriteModeDialog(self._selected_image.name, self, loc=self._loc)
+            dlg = WriteModeDialog(self._selected_image.name, self)
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return
             write_mode = dlg.selected_mode()
 
         win_custom = WindowsCustomizeOptions()
         if boot_sel == "iso" and write_mode == "iso" and ((self._image_info and self._image_info.looks_like_windows) or self._force_wue):
-            wue = WindowsExperienceDialog(self, loc=self._loc)
+            wue = WindowsExperienceDialog(self)
             if wue.exec() != QDialog.DialogCode.Accepted:
                 return
             win_custom = wue.get_options()
@@ -1152,7 +1144,7 @@ class MainWindow(QMainWindow):
         self._append_log(message)
         if ok:
             self.progress.setValue(100)
-            self._set_status(self._loc.get("ready", "READY"))
+            self._set_status("READY")
         else:
             self._set_status(message)
             QMessageBox.warning(self, "SmartBoot", message)
@@ -1161,90 +1153,8 @@ class MainWindow(QMainWindow):
     # Toolbar dialogs & helpers
     # ------------------------------------------------------------------
 
-    def _show_language_menu(self) -> None:
-        menu = QMenu(self)
-        discovered = list(list_locales(self.app_root).keys())
-        langs = discovered or [
-            "English (en-US)",
-            "Deutsch (de-DE)",
-            "Español (es-ES)",
-            "Français (fr-FR)",
-            "日本語 (ja-JP)",
-            "Português (pt-BR)",
-            "Русский (ru-RU)",
-            "简体中文 (zh-CN)",
-        ]
-        for lang in langs:
-            act = QAction(lang, self)
-            act.setCheckable(True)
-            act.setChecked(lang == self._language)
-            act.triggered.connect(lambda _, l=lang: self._set_language(l))
-            menu.addAction(act)
-        menu.exec(self.lang_btn.mapToGlobal(self.lang_btn.rect().topLeft()))
-
-    def _apply_localization(self, loc: dict[str, str]) -> None:
-        if not loc:
-            return
-        self._hdr_drive.setText(loc.get("drive_properties", "Drive Properties"))
-        self._lbl_device.setText(loc.get("device", "Device"))
-        self._lbl_boot.setText(loc.get("boot_selection", "Boot selection"))
-        self.select_button.setText(loc.get("select", "SELECT"))
-        self._lbl_image_opt.setText(loc.get("image_option", "Image option"))
-        self._lbl_persist.setText(loc.get("persistent_size", "Persistent partition size"))
-        self._lbl_scheme.setText(loc.get("partition_scheme", "Partition scheme"))
-        self._lbl_target.setText(loc.get("target_system", "Target system"))
-
-        if not self._devices and self.device_combo.count() > 0 and self.device_combo.currentData() is None:
-            self.device_combo.setItemText(0, loc.get("no_usb_drive", "No USB drive detected"))
-        if self._selected_image is None:
-            self.boot_combo.setItemText(0, loc.get("boot_iso_prompt", "Disk or ISO image (Please select)"))
-        non_boot_idx = self.boot_combo.findData("non_bootable")
-        if non_boot_idx >= 0:
-            self.boot_combo.setItemText(non_boot_idx, loc.get("boot_non_bootable", "Non bootable"))
-        auto_idx = self.scheme_combo.findData("auto")
-        if auto_idx >= 0:
-            self.scheme_combo.setItemText(auto_idx, loc.get("scheme_auto", "Automatic"))
-        clust_idx = self.cluster_combo.findData(4096)
-        if clust_idx >= 0:
-            self.cluster_combo.setItemText(clust_idx, loc.get("bytes_default", "4096 bytes (Default)"))
-
-        drv_key = "hide_adv_drive" if self.adv_drive_toggle.isChecked() else "show_adv_drive"
-        drv_def = "▾  Hide advanced drive properties" if self.adv_drive_toggle.isChecked() else "▸  Show advanced drive properties"
-        self.adv_drive_toggle.setText(loc.get(drv_key, drv_def))
-        self.chk_usb_hdd.setText(loc.get("list_usb_hdd", "List USB Hard Drives"))
-        self.chk_old_bios.setText(loc.get("fix_old_bios", "Add fixes for old BIOSes (extra partition, align, etc.)"))
-        self.chk_smartboot_mbr.setText(loc.get("use_smartboot_mbr", "Use SmartBoot MBR with BIOS ID"))
-
-        self._hdr_format.setText(loc.get("format_options", "Format Options"))
-        self._lbl_label.setText(loc.get("volume_label", "Volume label"))
-        self._lbl_fs.setText(loc.get("file_system", "File system"))
-        self._lbl_cluster.setText(loc.get("cluster_size", "Cluster size"))
-
-        fmt_key = "hide_adv_format" if self.adv_format_toggle.isChecked() else "show_adv_format"
-        fmt_def = "▾  Hide advanced format options" if self.adv_format_toggle.isChecked() else "▸  Show advanced format options"
-        self.adv_format_toggle.setText(loc.get(fmt_key, fmt_def))
-        self.chk_quick_format.setText(loc.get("quick_format", "Quick format"))
-        self.chk_extended_label.setText(loc.get("extended_label", "Create extended label and icon files"))
-        self.chk_verify.setText(loc.get("verify_written", "Verify written image / files (SHA-256 read-back)"))
-        self.chk_bad_blocks.setText(loc.get("bad_blocks", "Check device for bad blocks"))
-
-        self._hdr_status.setText(loc.get("status", "Status"))
-        self.start_button.setText(loc.get("start", "START"))
-        self._log_dialog.apply_localization(loc)
-        if self._write_running():
-            self.close_button.setText(loc.get("cancel", "CANCEL"))
-        else:
-            self.close_button.setText(loc.get("close", "CLOSE"))
-            self._set_status(loc.get("ready", "READY"))
-
-    def _set_language(self, lang: str) -> None:
-        self._language = lang
-        self._loc = load_locale(lang, self.app_root)
-        self._apply_localization(self._loc)
-        self._append_log(f"Application locale set to: {lang}")
-
     def _open_settings(self) -> None:
-        dlg = SettingsDialog(self._dark_mode, self._expand_advanced_default, self, loc=self._loc)
+        dlg = SettingsDialog(self._dark_mode, self._expand_advanced_default, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._dark_mode = bool(dlg.theme_combo.currentData())
             self._expand_advanced_default = dlg.expand_chk.isChecked()
@@ -1284,7 +1194,7 @@ class MainWindow(QMainWindow):
 
     def _set_busy(self, busy: bool) -> None:
         self.start_button.setEnabled(not busy)
-        self.close_button.setText(self._loc.get("cancel", "CANCEL") if busy else self._loc.get("close", "CLOSE"))
+        self.close_button.setText("CANCEL" if busy else "CLOSE")
         self.close_button.setEnabled(True)
         for w in (
             self.device_combo,
@@ -1364,8 +1274,6 @@ class MainWindow(QMainWindow):
         if self._expand_advanced_default:
             self.adv_drive_toggle.setChecked(True)
             self.adv_format_toggle.setChecked(True)
-        if self._loc:
-            self._apply_localization(self._loc)
 
     def _save_settings(self) -> None:
         self._settings.dark_mode = self._dark_mode
@@ -1377,7 +1285,6 @@ class MainWindow(QMainWindow):
         self._settings.fix_old_bios = self.chk_old_bios.isChecked()
         self._settings.use_smartboot_mbr = self.chk_smartboot_mbr.isChecked()
         self._settings.smartboot_mbr_bios_id = str(self.bios_id_combo.currentData() or "0x80")
-        self._settings.language = self._language
         self._settings.recent_images = [str(p) for p in self._recent_images[:10]]
         self._settings_store.save(self._settings)
 

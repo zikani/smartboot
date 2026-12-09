@@ -309,15 +309,10 @@ class TestSmartBootFeatures(unittest.TestCase):
         self.assertFalse(w.adv_drive_panel.isHidden())
         self.assertFalse(w.adv_format_panel.isHidden())
         self.assertFalse(w.chk_verify.isHidden())
-        w._set_language("Deutsch (de-DE)")
         self.assertEqual(w.start_button.text(), "START")
-        self.assertEqual(w.close_button.text(), "SCHLIESSEN")
-        self.assertEqual(w.chk_usb_hdd.text(), "USB-Festplatten auflisten")
-        self.assertEqual(w.chk_quick_format.text(), "Schnellformatierung")
-        self.assertEqual(w.adv_drive_toggle.text(), "▾  Erweiterte Laufwerkseigenschaften ausblenden")
-        self.assertEqual(w.adv_format_toggle.text(), "▾  Erweiterte Formatierungsoptionen ausblenden")
-        self.assertEqual(w.scheme_combo.itemText(w.scheme_combo.findData("auto")), "Automatisch")
-        self.assertEqual(w._log_dialog.windowTitle(), "Protokoll")
+        self.assertEqual(w.close_button.text(), "CLOSE")
+        self.assertEqual(w.scheme_combo.itemText(w.scheme_combo.findData("auto")), "Automatic")
+        self.assertEqual(w._log_dialog.windowTitle(), "Log")
 
         for expected_boot in ("syslinux4", "grub4dos", "reactos", "uefi_shell"):
             self.assertGreaterEqual(w.boot_combo.findData(expected_boot), 0, f"Missing boot_combo {expected_boot}")
@@ -338,14 +333,14 @@ class TestSmartBootFeatures(unittest.TestCase):
 
         from gui.dialogs import DownloadIsoDialog, SettingsDialog, WindowsExperienceDialog
 
-        sd = SettingsDialog(False, False, w, loc=w._loc)
-        self.assertEqual(sd.windowTitle(), "Einstellungen")
+        sd = SettingsDialog(False, False, w)
+        self.assertEqual(sd.windowTitle(), "Settings")
         sd.close()
-        wue = WindowsExperienceDialog(w, loc=w._loc)
-        self.assertEqual(wue.windowTitle(), "Windows-Benutzererfahrung")
+        wue = WindowsExperienceDialog(w)
+        self.assertEqual(wue.windowTitle(), "Windows User Experience")
         wue.close()
-        dl = DownloadIsoDialog(parent=w, loc=w._loc)
-        self.assertEqual(dl.windowTitle(), "ISO-Abbild herunterladen")
+        dl = DownloadIsoDialog(parent=w)
+        self.assertEqual(dl.windowTitle(), "Download ISO Image")
         dl.close()
         w.close()
         app.processEvents()
@@ -449,15 +444,16 @@ class TestSmartBootFeatures(unittest.TestCase):
         self.assertEqual(rel_count, 0)
         self.assertIsInstance(rel_info, list)
 
-    def test_res_assets_bundle_and_localization(self) -> None:
+    def test_res_assets_bundle(self) -> None:
         from imaging.device import detect_device_locks
-        from resources import list_locales, load_bytes_resource, load_locale, load_text_resource, verify_resource_digest
+        from resources import load_bytes_resource, load_text_resource, verify_resource_digest
 
         for subdir in (
             "mbr", "uefi", "syslinux", "grub", "grub2", "freedos",
-            "hogger", "icons", "loc", "md5", "scripts", "setup",
+            "hogger", "icons", "md5", "scripts", "setup",
         ):
             self.assertTrue((ROOT / "res" / subdir).is_dir(), f"Missing res/{subdir}")
+        self.assertFalse((ROOT / "res" / "loc").exists(), "res/loc should be removed")
 
         # Real x86 LBA MBR (INT 13h AH=42h -> B4 42 CD 13) & signature
         mbr_bytes = load_bytes_resource("mbr", "mbr.bin", app_root=ROOT)
@@ -496,7 +492,6 @@ class TestSmartBootFeatures(unittest.TestCase):
             self.assertEqual(bundled_mbr, mbr_bytes)
             self.assertTrue(verify_resource_digest("mbr/mbr.bin", bundled_mbr, app_root=fake_root))
             self.assertFalse(verify_resource_digest("mbr/mbr.bin", b"tampered", app_root=fake_root))
-            self.assertIn("Français (fr-FR)", list_locales(fake_root))
 
         # Portable smartboot.ini override precedence
         with tempfile.TemporaryDirectory() as tmp:
@@ -510,26 +505,6 @@ class TestSmartBootFeatures(unittest.TestCase):
         # Device lock detection helper returns cleanly
         locks = detect_device_locks(UsbDevice("/dev/nonexistent_smartboot", "Test", 1024**3), ROOT)
         self.assertIsInstance(locks, list)
-
-        locales = list_locales(ROOT)
-        self.assertEqual(len(locales), 8)
-        for expected_loc in (
-            "English (en-US)",
-            "Deutsch (de-DE)",
-            "Français (fr-FR)",
-            "Español (es-ES)",
-            "日本語 (ja-JP)",
-            "简体中文 (zh-CN)",
-            "Português (pt-BR)",
-            "Русский (ru-RU)",
-        ):
-            self.assertIn(expected_loc, locales)
-        en_keys = set(load_locale("English (en-US)", ROOT).keys())
-        for loc_name in locales:
-            loc_keys = set(load_locale(loc_name, ROOT).keys())
-            self.assertEqual(loc_keys, en_keys, f"Locale key mismatch in {loc_name}")
-        fr = load_locale("Français (fr-FR)", ROOT)
-        self.assertEqual(fr.get("close"), "FERMER")
 
 
 if __name__ == "__main__":
