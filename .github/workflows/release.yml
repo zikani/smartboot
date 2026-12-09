@@ -127,6 +127,7 @@ jobs:
             ${BUNDLE_OPT} \
             --name SmartBoot \
             --paths src \
+            --additional-hooks-dir packaging/hooks \
             --icon res/icons/smartboot.ico \
             --add-data "res${SEP}res" \
             --hidden-import res.uefi.build_uefi_ntfs \
