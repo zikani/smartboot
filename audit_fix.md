@@ -161,3 +161,26 @@ SB-01 through SB-06 remain open until the device-protection, subprocess return-c
 - Add a packaging regression test that inspects the frozen bundle or runs a smoke-test executable. Confirm hook behavior on Windows, Linux and macOS, including the workflow's onefile/onedir differences.
 
 **Disposition:** The hook override is a plausible targeted packaging fix, but runtime correctness is not yet established by source inspection alone. The commit does not remediate SB-01 through SB-06 or the previously documented preview-server risk. No build or physical-device test was run as part of this static review.
+
+
+## Latest commit re-audit — 9 Dec 2026
+
+**Commit:** `0c2e8ba90c3244d9423d46a5ffae78257617e805` — `test: enhance system disk safety validation tests`.
+
+### Review
+
+The test expands `test_system_disk_always_refused` to cover both a mounted Linux root partition and an empty mount list, while retaining Windows physical-drive and disk-path cases. The mocked `_read_proc_mounts` values are scoped to each case. This is a useful test improvement, but it changes tests only; it does not modify the production write guard.
+
+**CI evidence:** All four unit-test matrix jobs passed (Windows/Linux, Python 3.11/3.12). Both packaging jobs failed at PyInstaller's `Package SmartBoot executable` step.
+
+### New finding SB-07 — custom USB hook does not override the contrib hook in CI
+**Severity: High (release build blocker)**  
+**Locations:** `packaging/hooks/hook-usb.py`; `.github/workflows/ci.yml` and release workflow PyInstaller commands.
+
+Although the local hook declares only `hiddenimports = ["usb.devices"]`, the captured Python 3.12 Linux and Windows build logs show PyInstaller processing `_pyinstaller_hooks_contrib/stdhooks/hook-usb.py`. That upstream hook imports `usb.core`, which is absent because this project uses its own `src/usb` package. PyInstaller then raises `ImportErrorWhenRunningHook`. The local hook directory being passed via `--additional-hooks-dir` has therefore not prevented the conflicting standard hook from running in the tested build configuration.
+
+**Required fix:** Use a supported PyInstaller hook-priority/override mechanism or explicitly exclude/replace the conflicting upstream hook in a way verified against the installed PyInstaller and hooks-contrib versions. Do not simply add PyUSB as a dependency unless the project intentionally adopts PyUSB. Add build tests that inspect hook resolution and run a clean frozen executable smoke test on Linux and Windows.
+
+**Required validation:** Re-run both Python 3.12 packaging jobs and the release workflow. A green unit-test matrix does not clear this packaging blocker.
+
+**Disposition:** SB-07 is confirmed from CI logs. SB-01 through SB-06 and the preview-server finding remain open. No production code or local tests were run during this review.
