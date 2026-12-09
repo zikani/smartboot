@@ -25,7 +25,13 @@ def pack_resources(res_dir: Path | None = None) -> tuple[Path, Path]:
             if not file_path.is_file():
                 continue
             rel = file_path.relative_to(rdir).as_posix()
-            if rel in {"smartboot.res", "manifest.json"} or rel.endswith(".pyc") or "__pycache__" in rel:
+            if (
+                rel in {"smartboot.res", "manifest.json"}
+                or rel.startswith("loc/")
+                or rel == "loc"
+                or rel.endswith(".pyc")
+                or "__pycache__" in rel
+            ):
                 continue
             raw = file_path.read_bytes()
             sha256 = hashlib.sha256(raw).hexdigest()

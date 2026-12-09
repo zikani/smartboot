@@ -49,7 +49,7 @@ jobs:
           python res/uefi/build_uefi_ntfs.py
           python res/freedos/build_dos.py
           python res/scripts/pack_resources.py
-          python -m compileall -q main.py src res
+          python -m compileall -q main.py src res tests
           if [ "${{ runner.os }}" = "Linux" ]; then
             export XDG_RUNTIME_DIR="${RUNNER_TEMP}/xdg-runtime"
             mkdir -p "${XDG_RUNTIME_DIR}"

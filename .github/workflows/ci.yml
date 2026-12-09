@@ -47,7 +47,7 @@ jobs:
           python res/scripts/pack_resources.py
 
       - name: Byte-compile Python sources
-        run: python -m compileall -q main.py src res
+        run: python -m compileall -q main.py src res tests
 
       - name: Run unit tests
         shell: bash

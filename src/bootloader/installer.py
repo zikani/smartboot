@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from imaging.device import CHUNK_SIZE, open_device
 from imaging.iso import ImageInfo
 from resources import load_bytes_resource, load_text_resource
 from usb.devices import UsbDevice

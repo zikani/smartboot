@@ -63,8 +63,8 @@
       "sha256": "21e93d1e1b1ab38d50e8e1fbe967f45cd2ae4f2b734817f83642edd5f87cacb4"
     },
     "scripts/pack_resources.py": {
-      "size": 1585,
-      "sha256": "5eb49ddd0d559b2d4dec8c84d754a8c54de0ae6d448f03abf5800263c91c0e98"
+      "size": 1723,
+      "sha256": "d8f0eae4c5b81eb9ce68711ce2b31a01f04ca907b0c2d537ec1018728e52fd98"
     },
     "scripts/san_policy.xml": {
       "size": 367,

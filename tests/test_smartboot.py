@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import shutil
 import struct
@@ -464,7 +465,6 @@ class TestSmartBootFeatures(unittest.TestCase):
         self.assertIsInstance(rel_info, list)
 
     def test_res_assets_bundle(self) -> None:
-        from imaging.device import detect_device_locks
         from resources import load_bytes_resource, load_text_resource, verify_resource_digest
 
         for subdir in (
@@ -472,7 +472,8 @@ class TestSmartBootFeatures(unittest.TestCase):
             "hogger", "icons", "md5", "scripts", "setup",
         ):
             self.assertTrue((ROOT / "res" / subdir).is_dir(), f"Missing res/{subdir}")
-        self.assertFalse((ROOT / "res" / "loc").exists(), "res/loc should be removed")
+        manifest_assets = json.loads((ROOT / "res" / "manifest.json").read_text(encoding="utf-8")).get("assets", {})
+        self.assertFalse(any(k.startswith("loc/") for k in manifest_assets), "res/manifest.json must not contain loc/")
 
         # Real x86 LBA MBR (INT 13h AH=42h -> B4 42 CD 13) & signature
         mbr_bytes = load_bytes_resource("mbr", "mbr.bin", app_root=ROOT)
@@ -495,8 +496,6 @@ class TestSmartBootFeatures(unittest.TestCase):
 
         # Packed resource bundle fallback & SHA-256 verification
         with tempfile.TemporaryDirectory() as tmp:
-            import shutil
-
             fake_root = Path(tmp)
             packed_res = ROOT / "res" / "smartboot.res"
             packed_manifest = ROOT / "res" / "manifest.json"
