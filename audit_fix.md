@@ -106,3 +106,40 @@ The scan opens the selected device read/write where possible (382–384), iterat
 ## Audit limitations
 
 This report traces the core destructive write path and cited backend/formatter sections. It does not claim every bootloader, GUI, downloader, resource-packaging or platform helper has been line-reviewed. Do not enable real-device writes on the strength of this report alone; complete the per-platform target-resolution and command-failure test matrix first.
+
+
+## Update — current-main commit review (9 Dec 2026)
+
+**New source commit reviewed:** `0522365f5b52f04df87975b7b1522298c5db1e12` — removes localization JSON assets and dynamic localization handling from the GUI. The commit changes `src/gui/dialogs.py`, `src/gui/main_window.py`, `src/gui/settings.py`, `src/resources.py`, `server.mjs`, resource manifests and UI tests. The imaging safety-critical blobs remain unchanged:
+
+- `src/imaging/writer.py`: 621 lines, blob `823bb4f8e27d71f46451dc49c7167c48f4c33a15`.
+- `src/imaging/device.py`: 472 lines, blob `3f8b1ed08414d2f443c02ac071c1be12a497fdde`.
+- `src/imaging/formatter.py`: 529 lines, blob `a68a0ca32a25e70c2755f8f1328c1074473020cd`.
+
+The localization refactor does not fix or invalidate SB-01 through SB-06. The UI is now hard-coded to English in the changed test expectations; localization removal is a product-scope change, not a disk-write safety fix.
+
+### New finding SB-07 — SmartBoot preview server exposes an unauthenticated remote desktop
+**Severity: Critical when the preview port is publicly reachable**  
+**Location:** `server.mjs:73, 117–123, 240–270`.
+
+The dependency-bootstrap HTTP server binds to `0.0.0.0` (line 73). The preview runtime starts `x11vnc` with `-nopw` (line 248), then starts websockify on an explicit `0.0.0.0` listener (lines 264–270) and proxies it to the local VNC port. Binding x11vnc to localhost does not protect the proxied websockify endpoint: anyone who can reach the published preview port can potentially open noVNC and control the SmartBoot desktop without authentication. This is especially dangerous if the preview process is deployed on a public cloud host or shared development environment.
+
+**Required fix:** Do not expose an unauthenticated VNC/noVNC endpoint. Bind the bridge to loopback and use an authenticated, access-controlled reverse proxy/tunnel; or add strong per-session authentication and origin protections before exposing it. Make preview mode explicit opt-in and keep it out of normal packaged/production startup. The temporary bootstrap page should also be protected or bound to loopback.
+
+**Required tests:** Start the preview server in an isolated test environment and assert the listener is loopback-only or protected by authentication; unauthenticated websocket/VNC handshakes must fail; authorized session access must work; verify shutdown closes every child process and listener.
+
+### New finding SB-08 — startup deletes X11 lock/socket files without checking whether the display is live
+**Severity: High (shared-host reliability and process interference)**  
+**Location:** `server.mjs:117–123, 219`.
+
+`cleanupStaleXLock()` unconditionally unlinks `/tmp/.X99-lock` and `/tmp/.X11-unix/X99` when they exist. It does not parse the lock PID or verify that the process owning display :99 is dead. On a shared host or when another Xvfb instance is already running, this can remove live display coordination files and cause collisions or disrupt the other process.
+
+**Required fix:** Read and validate the lock PID, verify process identity and display ownership, and only remove files when the owning process is confirmed dead. Prefer a per-process display number and private runtime directory over a global fixed :99.
+
+**Required tests:** Simulate a live lock PID, stale PID, malformed lock file and concurrent startup; assert live display files are never removed and concurrent instances select distinct displays.
+
+### Prior imaging findings remain open
+
+SB-01 through SB-06 remain open until the device-protection, subprocess return-code, bad-block test semantics, short-write handling and source-to-target verification requirements in this report are implemented and covered by tests. The unchanged imaging blobs are evidence that the GUI/localization commit did not address those paths.
+
+**Validation boundary:** This was a source review of the changed preview-server paths and current file-hash reconciliation. No public server was probed, no physical USB device was written, and no test suite was run as part of this documentation update.
