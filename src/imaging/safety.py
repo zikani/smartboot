@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import plistlib
+import posixpath
 import re
 import shutil
 import stat
@@ -16,6 +17,22 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from usb.devices import UsbDevice
+
+
+def makedev(major: int, minor: int) -> int:
+    """Portable Linux device number builder (works on Windows where os.makedev is absent)."""
+    if hasattr(os, "makedev"):
+        return os.makedev(major, minor)
+    return ((major & 0xFFF) << 8) | (minor & 0xFF) | ((minor & 0xFFFFF00) << 12) | ((major & ~0xFFF) << 32)
+
+
+def major_minor(rdev: int) -> tuple[int, int]:
+    """Portable device (major, minor) extractor (works on Windows where os.major/os.minor are absent)."""
+    if hasattr(os, "major") and hasattr(os, "minor"):
+        return (os.major(rdev), os.minor(rdev))
+    maj = ((rdev >> 8) & 0xFFF) | ((rdev >> 32) & ~0xFFF)
+    min_ = (rdev & 0xFF) | ((rdev >> 12) & 0xFFFFF00)
+    return (maj, min_)
 
 _LINUX_WHOLE_DISK_RE = re.compile(r"^/dev/(sd[a-z]+|nvme\d+n\d+|mmcblk\d+|vd[a-z]+|loop\d+)$")
 _LINUX_PART_RE = re.compile(
@@ -114,6 +131,8 @@ def _read_proc_mounts() -> list[tuple[str, str]]:
 
 
 def _realpath(path: str) -> str:
+    if (os.name == "nt" or sys.platform == "win32") and (path == "/dev" or path.startswith("/dev/")):
+        return posixpath.normpath(path)
     return os.path.realpath(path)
 
 
@@ -205,15 +224,22 @@ def _sysfs_read_int(path: Path) -> int | None:
         return None
 
 
-def _is_linux_backing_file(raw_path: str, real: str) -> bool:
-    """Allow explicit non-/dev regular files used as virtual USB backing images in tests."""
-    norm = raw_path.replace("\\", "/")
+def _is_backing_file(raw_path: str, real: str) -> bool:
+    """Allow explicit non-device regular image files used as virtual USB backing files in tests."""
+    norm = raw_path.strip().replace("\\", "/")
+    real_norm = real.strip().replace("\\", "/")
     if norm.startswith("/dev/") or norm.startswith("//./") or norm.startswith("//?/"):
         return False
-    if real.startswith("/dev/"):
+    if real_norm.startswith("/dev/") or real_norm.startswith("//./") or real_norm.startswith("//?/"):
+        return False
+    if _WIN_DISK_RE.match(raw_path.strip()):
         return False
     st = _stat_path(real)
     return st is not None and stat.S_ISREG(st.st_mode)
+
+
+def _is_linux_backing_file(raw_path: str, real: str) -> bool:
+    return _is_backing_file(raw_path, real)
 
 
 def _strip_linux_partition(path: str) -> tuple[str | None, bool]:
@@ -255,7 +281,7 @@ def _resolve_linux_target(device_id: str, expected_size: int | None = None) -> C
 
     rdev_mm: tuple[int, int] | None = None
     if st is not None and stat.S_ISBLK(st.st_mode):
-        rdev_mm = (os.major(st.st_rdev), os.minor(st.st_rdev))
+        rdev_mm = major_minor(st.st_rdev)
 
     # Resolve parent disks via lsblk or sysfs first so symlinks, dm-crypt, and LVM map cleanly.
     candidates: list[str] = []
@@ -289,7 +315,7 @@ def _resolve_linux_target(device_id: str, expected_size: int | None = None) -> C
 
         canon_st = _stat_path(canon)
         canon_mm = (
-            (os.major(canon_st.st_rdev), os.minor(canon_st.st_rdev))
+            major_minor(canon_st.st_rdev)
             if (canon_st is not None and stat.S_ISBLK(canon_st.st_mode))
             else rdev_mm
         )
@@ -343,7 +369,7 @@ def _resolve_linux_source_to_disks(src: str, mount_point: str) -> list[Canonical
             st = _stat_path(real)
             dev_name = Path(real).name
             if st is not None and stat.S_ISBLK(st.st_mode):
-                sys_name = _sysfs_dev_from_rdev(os.major(st.st_rdev), os.minor(st.st_rdev))
+                sys_name = _sysfs_dev_from_rdev(*major_minor(st.st_rdev))
                 if sys_name:
                     dev_name = sys_name
             lsblk_disks = _sysfs_resolve_linux_parents(dev_name)
@@ -354,7 +380,7 @@ def _resolve_linux_source_to_disks(src: str, mount_point: str) -> list[Canonical
         for d in lsblk_disks:
             d_real = _realpath(d)
             st = _stat_path(d_real)
-            mm = (os.major(st.st_rdev), os.minor(st.st_rdev)) if (st and stat.S_ISBLK(st.st_mode)) else None
+            mm = major_minor(st.st_rdev) if (st and stat.S_ISBLK(st.st_mode)) else None
             disks.append(
                 CanonicalDiskIdentity(
                     platform="linux",
@@ -367,14 +393,14 @@ def _resolve_linux_source_to_disks(src: str, mount_point: str) -> list[Canonical
     if not disks:
         st_mp = _stat_path(mount_point)
         if st_mp is not None:
-            maj, min_ = os.major(st_mp.st_dev), os.minor(st_mp.st_dev)
+            maj, min_ = major_minor(st_mp.st_dev)
             if maj > 0:
                 sys_name = _sysfs_dev_from_rdev(maj, min_)
                 if sys_name:
                     for d in _sysfs_resolve_linux_parents(sys_name):
                         d_real = _realpath(d)
                         st = _stat_path(d_real)
-                        mm = (os.major(st.st_rdev), os.minor(st.st_rdev)) if (st and stat.S_ISBLK(st.st_mode)) else None
+                        mm = major_minor(st.st_rdev) if (st and stat.S_ISBLK(st.st_mode)) else None
                         disks.append(
                             CanonicalDiskIdentity(
                                 platform="linux",
@@ -444,6 +470,20 @@ def _diskutil_info_plist(target: str) -> dict | None:
 
 def _resolve_darwin_target(device_id: str, expected_size: int | None = None) -> CanonicalDiskIdentity:
     raw = device_id.strip()
+    if not raw:
+        raise UnsafeTargetError("Target device path is empty.")
+    real = _realpath(raw)
+    if _is_backing_file(raw, real):
+        st = _stat_path(real)
+        return CanonicalDiskIdentity(
+            platform="darwin",
+            canonical_disk=real,
+            realpath=real,
+            disk_size=st.st_size if st else expected_size,
+            is_partition=False,
+            is_backing_file=True,
+            source="backing_file",
+        )
     m = _DARWIN_DEV_RE.match(raw)
     if not m:
         raise UnsafeTargetError(f"Refusing unsafe or unresolved macOS device: {device_id}")
@@ -563,6 +603,20 @@ def _powershell_windows_system_disks() -> list[int]:
 
 def _resolve_windows_target(device_id: str, expected_size: int | None = None) -> CanonicalDiskIdentity:
     raw = device_id.strip()
+    if not raw:
+        raise UnsafeTargetError("Target device path is empty.")
+    real = _realpath(raw)
+    if _is_backing_file(raw, real):
+        st = _stat_path(real)
+        return CanonicalDiskIdentity(
+            platform="win32",
+            canonical_disk=real,
+            realpath=real,
+            disk_size=st.st_size if st else expected_size,
+            is_partition=False,
+            is_backing_file=True,
+            source="backing_file",
+        )
     m = _WIN_DISK_RE.match(raw)
     if not m:
         raise UnsafeTargetError(f"Refusing unsafe or unresolved Windows target: {device_id}")
@@ -618,11 +672,14 @@ def _detect_target_platform(device_id: str, platform_override: str | None = None
         if platform_override.startswith("linux"):
             return "linux"
         return platform_override
-    low = device_id.strip().lower().replace("/", "\\")
+    stripped = device_id.strip()
+    low = stripped.lower().replace("/", "\\")
     if "physicaldrive" in low or low.startswith("\\\\.\\") or low.startswith("\\\\?\\"):
         return "win32"
-    if re.match(r"^/dev/r?disk\d+", device_id.strip()):
+    if re.match(r"^/dev/r?disk\d+(?:s\d+)?$", stripped):
         return "darwin"
+    if re.match(r"^/dev/(sd[a-z]+|nvme\d+n\d+|mmcblk\d+|vd[a-z]+|loop\d+|dm-\d+|mapper/|disk/)", stripped):
+        return "linux"
     if sys.platform == "win32":
         return "win32"
     if sys.platform == "darwin":

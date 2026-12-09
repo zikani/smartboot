@@ -36,7 +36,7 @@ from imaging.formatter import (
     write_extended_label_files,
 )
 from imaging.iso import ImageKind, compute_checksums, extract_iso_python, probe_image
-from imaging.safety import UnsafeTargetError, assert_safe_target_device
+from imaging.safety import UnsafeTargetError, assert_safe_target_device, makedev
 from imaging.writer import (
     DESTRUCTIVE_BAD_BLOCK_TOKEN,
     ImageWriter,
@@ -302,7 +302,11 @@ class TestSmartBootFeatures(unittest.TestCase):
     def test_gui_mainwindow_controls(self) -> None:
         if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
             os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
+        runtime_ctx = None
+        if sys.platform != "win32" and not os.environ.get("XDG_RUNTIME_DIR"):
+            runtime_ctx = tempfile.TemporaryDirectory(prefix="sb_xdg_")
+            os.chmod(runtime_ctx.name, 0o700)
+            os.environ["XDG_RUNTIME_DIR"] = runtime_ctx.name
         from PyQt6.QtWidgets import QApplication
         from gui.main_window import MainWindow
 
@@ -351,10 +355,14 @@ class TestSmartBootFeatures(unittest.TestCase):
         dl = DownloadIsoDialog(parent=w)
         self.assertEqual(dl.windowTitle(), "Download ISO Image")
         dl.close()
+        w._log_dialog.close()
         w.close()
         app.processEvents()
         w.deleteLater()
         app.processEvents()
+        if runtime_ctx is not None:
+            os.environ.pop("XDG_RUNTIME_DIR", None)
+            runtime_ctx.cleanup()
 
     def test_cross_platform_formatter_and_bad_block_scan(self) -> None:
         # Windows diskpart multi-partition + persistence + UEFI:NTFS script
@@ -535,6 +543,7 @@ class TestSmartBootFeatures(unittest.TestCase):
             reals = {k: v for k, v in extra.items() if k != "lsblk"}
             lsblk_map = extra.get("lsblk", {})
             with (
+                mock.patch("sys.platform", "linux"),
                 mock.patch("imaging.safety._read_proc_mounts", return_value=mounts),
                 mock.patch("imaging.safety._realpath", side_effect=lambda p, m=reals: m.get(p, p)),
                 mock.patch("imaging.safety._lsblk_parents", side_effect=lambda p, lm=lsblk_map: lm.get(p, [])),
@@ -594,8 +603,8 @@ class TestSmartBootFeatures(unittest.TestCase):
         from types import SimpleNamespace
 
         dev = UsbDevice("/dev/sdb", "Removable USB", 8 * 1024**3)
-        fake_sdb_stat = SimpleNamespace(st_mode=0o060660, st_rdev=os.makedev(8, 16), st_size=8 * 1024**3)
-        fake_nvme_stat = SimpleNamespace(st_mode=0o060660, st_rdev=os.makedev(259, 0), st_size=256 * 1024**3)
+        fake_sdb_stat = SimpleNamespace(st_mode=0o060660, st_rdev=makedev(8, 16), st_size=8 * 1024**3)
+        fake_nvme_stat = SimpleNamespace(st_mode=0o060660, st_rdev=makedev(259, 0), st_size=256 * 1024**3)
 
         real_stat = os.stat
 
@@ -695,6 +704,7 @@ class TestSmartBootFeatures(unittest.TestCase):
 
             mounts_list = [("/dev/nvme0n1p1", "/")] + ([("/dev/sdb1", "/mnt/usb")] if target_fail == "umount" else [])
             with (
+                mock.patch("sys.platform", "linux"),
                 mock.patch("imaging.safety._read_proc_mounts", return_value=mounts_list),
                 mock.patch("imaging.formatter.get_mounted_sources_for_disk", return_value=["/dev/sdb1"] if target_fail == "umount" else []),
                 mock.patch("os.path.exists", return_value=True),
@@ -726,6 +736,7 @@ class TestSmartBootFeatures(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, "", "")
 
         with (
+            mock.patch("sys.platform", "linux"),
             mock.patch("imaging.safety._read_proc_mounts", return_value=[("/dev/nvme0n1p1", "/")]),
             mock.patch("imaging.formatter.get_mounted_sources_for_disk", return_value=[]),
             mock.patch("os.path.exists", return_value=True),
@@ -738,6 +749,7 @@ class TestSmartBootFeatures(unittest.TestCase):
 
         # Missing executable fails cleanly before any destructive command
         with (
+            mock.patch("sys.platform", "linux"),
             mock.patch("imaging.safety._read_proc_mounts", return_value=[("/dev/nvme0n1p1", "/")]),
             mock.patch("os.path.exists", return_value=True),
             mock.patch("shutil.which", return_value=None),
@@ -749,6 +761,7 @@ class TestSmartBootFeatures(unittest.TestCase):
 
         # Short command timeout aborts immediately
         with (
+            mock.patch("sys.platform", "linux"),
             mock.patch("imaging.safety._read_proc_mounts", return_value=[("/dev/nvme0n1p1", "/")]),
             mock.patch("imaging.formatter.get_mounted_sources_for_disk", return_value=[]),
             mock.patch("os.path.exists", return_value=True),
@@ -850,15 +863,17 @@ class TestSmartBootFeatures(unittest.TestCase):
                 (dest_dir / "sources").mkdir(parents=True, exist_ok=True)
                 (dest_dir / "sources" / "install.wim").write_bytes(b"WIM")
 
+            real_which = shutil.which
+
             def _fake_which(name):
                 if name in ("wimlib-imagex", "bcdboot"):
                     return f"/usr/bin/{name}"
-                return shutil.which(name) if name == os.path.basename(sys.executable) else None
+                return real_which(name) if name == os.path.basename(sys.executable) else None
 
             def _fake_cancellable(cmd, **kwargs):
                 exe = os.path.basename(cmd[0])
                 if exe == "wimlib-imagex":
-                    win_target = Path(cmd[3]) / "Windows"
+                    win_target = Path(cmd[4]) / "Windows"
                     win_target.mkdir(parents=True, exist_ok=True)
                     return subprocess.CompletedProcess(cmd, 0, "applied", "")
                 return subprocess.CompletedProcess(cmd, 5, "", "bcdboot failure")

@@ -20,6 +20,7 @@ from imaging.safety import (
     UnsafeTargetError,
     assert_safe_target_device,
     get_mounted_sources_for_disk,
+    major_minor,
 )
 from usb.devices import UsbDevice
 
@@ -105,7 +106,7 @@ class LinuxDeviceBackend:
             raise DeviceError(f"Refusing non-block device path: {self._path}")
 
         # SB-02: Acquire exclusive raw handle BEFORE any destructive wipefs command
-        flags = os.O_RDWR | getattr(os, "O_EXCL", 0) | getattr(os, "O_SYNC", 0)
+        flags = os.O_RDWR | getattr(os, "O_EXCL", 0) | getattr(os, "O_SYNC", 0) | getattr(os, "O_BINARY", 0)
         fd: int | None = None
         try:
             fd = os.open(self._path, flags)
@@ -173,7 +174,7 @@ class LinuxDeviceBackend:
             if not stat.S_ISBLK(fd_st.st_mode):
                 raise DeviceError(f"Opened handle for {self._path} is no longer a block device.")
             if canonical.major_minor is not None:
-                actual_mm = (os.major(fd_st.st_rdev), os.minor(fd_st.st_rdev))
+                actual_mm = major_minor(fd_st.st_rdev)
                 if actual_mm != canonical.major_minor:
                     raise DeviceError(
                         f"Open handle device identity mismatch on {self._path}: "

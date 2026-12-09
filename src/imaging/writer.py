@@ -597,15 +597,16 @@ class ImageWriter:
         chunk_size = 512 * 1024
         bad_blocks = 0
 
+        binary_flag = getattr(os, "O_BINARY", 0)
         if destructive:
-            fd = os.open(target, os.O_RDWR)
+            fd = os.open(target, os.O_RDWR | binary_flag)
             mode_label = "DESTRUCTIVE write-read-verify"
             log(
                 f"WARNING: Running {passes}-pass {mode_label} scan on {target}. "
                 "All existing data in scanned sectors is permanently overwritten and will NOT be restored."
             )
         else:
-            fd = os.open(target, os.O_RDONLY)
+            fd = os.open(target, os.O_RDONLY | binary_flag)
             mode_label = "non-destructive read-only"
             log(f"Running {passes}-pass {mode_label} bad-block scan on {target}…")
 
@@ -805,7 +806,7 @@ def zero_mbr_gpt_sectors(
     head_target_len = 1024 * 1024
     tail_target_len = 64 * 1024
     try:
-        fd = os.open(target, os.O_RDWR)
+        fd = os.open(target, os.O_RDWR | getattr(os, "O_BINARY", 0))
         try:
             end_pos = os.lseek(fd, 0, os.SEEK_END)
             if end_pos <= 0:
@@ -862,10 +863,7 @@ def _detect_bcp47_locale() -> str:
     except Exception:
         lang = None
     if not lang:
-        try:
-            lang = locale.getdefaultlocale()[0]  # type: ignore[deprecated]
-        except Exception:
-            lang = None
+        lang = os.environ.get("LC_ALL") or os.environ.get("LANG") or ""
     if not lang or lang.upper() in ("C", "POSIX"):
         return "en-US"
     cleaned = lang.split(".")[0].replace("_", "-")

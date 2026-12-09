@@ -211,7 +211,7 @@ class BootloaderInstaller:
         if not os.path.exists(target_path):
             return
         try:
-            fd = os.open(target_path, os.O_RDWR)
+            fd = os.open(target_path, os.O_RDWR | getattr(os, "O_BINARY", 0))
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
                 sector0 = bytearray(os.read(fd, 512))
