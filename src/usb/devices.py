@@ -91,11 +91,13 @@ def _windows_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise UsbQueryError("Windows returned an unreadable disk list") from exc
+    from imaging.safety import is_system_disk
+
     rows = payload if isinstance(payload, list) else [payload]
     devices: list[UsbDevice] = []
     for row in rows:
         device_id = str(row.get("DeviceID") or "").strip()
-        if not device_id or device_id.upper().endswith("PHYSICALDRIVE0"):
+        if not device_id or is_system_disk(device_id, platform_override="win32"):
             continue
         model = str(row.get("Model") or "USB drive").strip()
         devices.append(UsbDevice(device_id, model, _as_int(row.get("Size"))))
@@ -103,6 +105,8 @@ def _windows_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
 
 
 def _linux_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
+    from imaging.safety import is_system_disk
+
     raw = str(
         _run(
             [
@@ -131,7 +135,7 @@ def _linux_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
             if not removable:
                 continue
         device_id = str(row.get("path") or "")
-        if not device_id or device_id == "/dev/sda":
+        if not device_id or is_system_disk(device_id, platform_override="linux"):
             continue
         model = str(row.get("model") or row.get("name") or "USB drive").strip()
         devices.append(UsbDevice(device_id, model, _as_int(row.get("size"))))
@@ -139,6 +143,8 @@ def _linux_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
 
 
 def _darwin_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
+    from imaging.safety import is_system_disk
+
     args = ["diskutil", "list", "-plist"] if include_usb_hdd else ["diskutil", "list", "-plist", "external"]
     raw = _run(args, binary=True)
     if not isinstance(raw, bytes):
@@ -150,10 +156,13 @@ def _darwin_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
     devices: list[UsbDevice] = []
     for row in payload.get("AllDisksAndPartitions") or []:
         identifier = str(row.get("DeviceIdentifier") or "")
-        if not identifier or identifier == "disk0":
+        if not identifier:
+            continue
+        dev_path = f"/dev/{identifier}"
+        if is_system_disk(dev_path, platform_override="darwin"):
             continue
         name = str(row.get("VolumeName") or identifier)
-        devices.append(UsbDevice(f"/dev/{identifier}", name, _as_int(row.get("Size"))))
+        devices.append(UsbDevice(dev_path, name, _as_int(row.get("Size"))))
     return devices
 
 

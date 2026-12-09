@@ -184,6 +184,9 @@ class BootloaderInstaller:
         bios_id_str: str,
         log: Optional[Callable[[str], None]],
     ) -> None:
+        from imaging.safety import assert_safe_target_device
+
+        canonical = assert_safe_target_device(device)
         try:
             bios_id = max(0x80, min(0xFF, int(bios_id_str, 16)))
         except ValueError:
@@ -202,7 +205,7 @@ class BootloaderInstaller:
             self._write_mbr_windows(device, code, bios_id_str, log)
             return
 
-        target_path = device.device_id
+        target_path = canonical.canonical_disk
         if sys.platform == "darwin" and target_path.startswith("/dev/disk"):
             target_path = target_path.replace("/dev/disk", "/dev/rdisk", 1)
         if not os.path.exists(target_path):
@@ -210,7 +213,6 @@ class BootloaderInstaller:
         try:
             fd = os.open(target_path, os.O_RDWR)
             try:
-                # Read full 512-byte sector 0 to preserve partition table [440:512]
                 os.lseek(fd, 0, os.SEEK_SET)
                 sector0 = bytearray(os.read(fd, 512))
                 if len(sector0) < 512:
@@ -218,7 +220,13 @@ class BootloaderInstaller:
                 sector0[:440] = code[:440]
                 sector0[510:512] = b"\x55\xAA"
                 os.lseek(fd, 0, os.SEEK_SET)
-                os.write(fd, bytes(sector0))
+                payload = memoryview(bytes(sector0))
+                written = 0
+                while written < len(payload):
+                    n = os.write(fd, payload[written:])
+                    if n <= 0:
+                        raise OSError(f"Short MBR write ({written}/{len(payload)})")
+                    written += n
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -248,13 +256,14 @@ class BootloaderInstaller:
             _close_handle,
             _flush_file_buffers,
             _k32,
-            _normalize_device_path,
             _set_file_pointer,
             _write_file,
         )
+        from imaging.safety import assert_safe_target_device
         from ctypes import wintypes
 
-        path = _normalize_device_path(device.device_id)
+        canonical = assert_safe_target_device(device, platform_override="win32")
+        path = canonical.canonical_disk
         handle = _k32().CreateFileW(
             path,
             GENERIC_READ | GENERIC_WRITE,
@@ -281,7 +290,9 @@ class BootloaderInstaller:
             sector0[510:512] = b"\x55\xAA"
             _set_file_pointer(int(handle), 0)
             written = wintypes.DWORD(0)
-            _write_file(int(handle), bytes(sector0), 512, ctypes.byref(written))
+            ok = _write_file(int(handle), bytes(sector0), 512, ctypes.byref(written))
+            if not ok or written.value != 512:
+                raise OSError(f"Short Windows MBR write ({written.value}/512)")
             _flush_file_buffers(int(handle))
             if log:
                 log(f"Installed 440-byte SmartBoot LBA MBR on Windows (BIOS ID {bios_id_str}).")

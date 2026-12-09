@@ -10,13 +10,149 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+from imaging.safety import (
+    CanonicalDiskIdentity,
+    assert_safe_target_device,
+    get_mounted_sources_for_disk,
+)
 from resources import load_bytes_resource
 from usb.devices import UsbDevice
 
-_SAFE_LINUX_DEV_RE = re.compile(r"^/dev/(sd[a-z]+|nvme\d+n\d+|mmcblk\d+|vd[a-z]+)$")
+
+class FormatCommandError(RuntimeError):
+    """Structured failure from a checked partitioning/formatting command."""
+
+    def __init__(
+        self,
+        stage: str,
+        argv: list[str],
+        returncode: int | None,
+        stderr: str,
+        *,
+        partial_destructive: bool = False,
+        message: str | None = None,
+    ) -> None:
+        self.stage = stage
+        self.argv = list(argv)
+        self.returncode = returncode
+        self.stderr = stderr
+        self.partial_destructive = partial_destructive
+        summary = message or (
+            f"[{stage}] command {argv!r} failed (exit={returncode}): {stderr.strip() or 'no error output'}"
+        )
+        if partial_destructive:
+            summary = (
+                f"{summary} [PARTIAL DESTRUCTIVE FAILURE: disk metadata on target may have been modified "
+                "and formatting did NOT complete]"
+            )
+        super().__init__(summary)
+
+
+@dataclass(frozen=True)
+class PartitionRecord:
+    number: int
+    start_bytes: int
+    end_bytes: int
+    size_bytes: int
+    fs_type: str
+
+
+def _parse_parted_machine_table(output: str) -> tuple[str, list[PartitionRecord]]:
+    """Parse `parted -s -m <dev> unit B print` output into (table_type, partitions)."""
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip() and ln.strip() != "BYT;"]
+    table_type = ""
+    records: list[PartitionRecord] = []
+    for ln in lines:
+        fields = ln.rstrip(";").split(":")
+        if not fields:
+            continue
+        if fields[0].startswith("/dev/") and len(fields) >= 6:
+            table_type = fields[5].strip().lower()
+            continue
+        if fields[0].isdigit() and len(fields) >= 5:
+            def _b(val: str) -> int:
+                cleaned = val.strip().rstrip("B")
+                return int(cleaned)
+
+            records.append(
+                PartitionRecord(
+                    number=int(fields[0]),
+                    start_bytes=_b(fields[1]),
+                    end_bytes=_b(fields[2]),
+                    size_bytes=_b(fields[3]),
+                    fs_type=fields[4].strip().lower(),
+                )
+            )
+    return table_type, records
+
+
+def _run_checked_command(
+    stage: str,
+    argv: list[str],
+    *,
+    timeout: int = 30,
+    partial_destructive: bool = False,
+    input_text: str | None = None,
+    creationflags: int = 0,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a subprocess command without shell, failing explicitly on missing tool, timeout, or non-zero exit."""
+    exe = argv[0]
+    if not os.path.isabs(exe) and shutil.which(exe) is None:
+        raise FormatCommandError(
+            stage,
+            argv,
+            None,
+            f"Required executable not found: {exe}",
+            partial_destructive=partial_destructive,
+        )
+    try:
+        proc = subprocess.run(
+            argv,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=creationflags,
+        )
+    except FileNotFoundError as exc:
+        raise FormatCommandError(
+            stage,
+            argv,
+            None,
+            f"Executable not found: {exc}",
+            partial_destructive=partial_destructive,
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise FormatCommandError(
+            stage,
+            argv,
+            None,
+            f"Command timed out after {timeout}s",
+            partial_destructive=partial_destructive,
+        ) from exc
+    except OSError as exc:
+        raise FormatCommandError(
+            stage,
+            argv,
+            None,
+            str(exc),
+            partial_destructive=partial_destructive,
+        ) from exc
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise FormatCommandError(
+            stage,
+            argv,
+            proc.returncode,
+            detail,
+            partial_destructive=partial_destructive,
+        )
+    return proc
 
 
 def sanitize_volume_label(label: str, filesystem: str) -> str:
@@ -136,6 +272,7 @@ class DiskFormatter:
         fix_old_bios: bool = False,
         uefi_ntfs_helper: bool = False,
         log: Optional[Callable[[str], None]] = None,
+        expected_identity: CanonicalDiskIdentity | None = None,
     ) -> Path:
         """Partition and format target USB device, returning mounted volume path."""
         label = sanitize_volume_label(volume_label, filesystem)
@@ -152,6 +289,7 @@ class DiskFormatter:
                 fix_old_bios,
                 uefi_ntfs_helper,
                 log,
+                expected_identity=expected_identity,
             )
         elif self.platform == "win32":
             mnt = self._format_windows(
@@ -166,6 +304,7 @@ class DiskFormatter:
                 fix_old_bios,
                 uefi_ntfs_helper,
                 log,
+                expected_identity=expected_identity,
             )
         elif self.platform == "darwin":
             mnt = self._format_darwin(
@@ -178,6 +317,7 @@ class DiskFormatter:
                 fix_old_bios,
                 uefi_ntfs_helper,
                 log,
+                expected_identity=expected_identity,
             )
         else:
             raise RuntimeError(f"Unsupported platform for formatting: {self.platform}")
@@ -199,10 +339,16 @@ class DiskFormatter:
         fix_old_bios: bool,
         uefi_ntfs_helper: bool,
         log: Optional[Callable[[str], None]],
+        *,
+        expected_identity: CanonicalDiskIdentity | None = None,
     ) -> Path:
-        dev = device.device_id
-        if not _SAFE_LINUX_DEV_RE.match(dev) or dev == "/dev/sda":
-            raise ValueError(f"Refusing unsafe device path: {dev}")
+        # SB-01: Canonical OS/boot/EFI system-disk guard BEFORE any unmount or destructive step
+        canonical = assert_safe_target_device(
+            device,
+            expected_identity=expected_identity,
+            platform_override="linux",
+        )
+        dev = canonical.canonical_disk
         if not os.path.exists(dev):
             raise FileNotFoundError(f"Device node not found: {dev}")
 
@@ -211,27 +357,64 @@ class DiskFormatter:
             raise RuntimeError("Linux formatting requires 'parted' to be installed.")
 
         sep = "p" if dev[-1].isdigit() else ""
-        for i in range(1, 16):
-            p = f"{dev}{sep}{i}"
-            if os.path.exists(p):
-                subprocess.run(["umount", "-f", p], capture_output=True, timeout=15)
-        subprocess.run(["umount", "-f", dev], capture_output=True, timeout=15)
+        part1 = f"{dev}{sep}1"
+        part2 = f"{dev}{sep}2"
 
-        if shutil.which("wipefs"):
-            subprocess.run(["wipefs", "-a", dev], capture_output=True, timeout=20)
-        if not quick_format:
-            subprocess.run(
-                ["dd", "if=/dev/zero", f"of={dev}", "bs=1M", "count=16", "conv=fsync"],
-                capture_output=True,
-                timeout=60,
-            )
+        # Preflight-check formatter executable availability BEFORE wiping anything destructive
+        mkfs_cmd = linux_mkfs_command(part1, filesystem, label, cluster_size, quick_format)
+        if not mkfs_cmd:
+            raise RuntimeError(f"Formatter tool for {filesystem} is not installed.")
 
         pt_label = "gpt" if scheme == "gpt" else "msdos"
+        tail_mb = 2 if (fix_old_bios and pt_label == "msdos") or (uefi_ntfs_helper and filesystem.upper() == "NTFS") else 0
+        has_persistence = (
+            persistent_size_mb > 0
+            and device.size > (persistent_size_mb + 256 + tail_mb) * 1024 * 1024
+        )
+        if has_persistence and not shutil.which("mkfs.ext4"):
+            raise RuntimeError("Linux persistence partitioning requires 'mkfs.ext4' to be installed.")
+
+        # Unmount busy partitions strictly checking every umount exit status
+        for mounted_src in get_mounted_sources_for_disk(dev):
+            _run_checked_command("unmount", ["umount", "-f", mounted_src], timeout=15)
+        remaining_mounts = get_mounted_sources_for_disk(dev)
+        if remaining_mounts:
+            raise FormatCommandError(
+                "unmount",
+                ["umount", dev],
+                1,
+                f"Target remains mounted/busy: {', '.join(remaining_mounts)}",
+            )
+
+        # Destructive preparation & partitioning with checked runner (SB-03)
+        wipefs_bin = shutil.which("wipefs")
+        if wipefs_bin:
+            _run_checked_command(
+                "wipefs",
+                [wipefs_bin, "-a", dev],
+                timeout=20,
+                partial_destructive=True,
+            )
+
+        if not quick_format:
+            _run_checked_command(
+                "dd_zero",
+                ["dd", "if=/dev/zero", f"of={dev}", "bs=1M", "count=16", "conv=fsync"],
+                timeout=60,
+                partial_destructive=True,
+            )
+
+        # Revalidate canonical identity right before destructive partition table creation
+        assert_safe_target_device(device, expected_identity=canonical, platform_override="linux")
+
         if log:
             log(f"Creating {pt_label.upper()} partition table on {dev}…")
-        r = subprocess.run([parted, "-s", dev, "mklabel", pt_label], capture_output=True, text=True, timeout=20)
-        if r.returncode != 0:
-            raise RuntimeError(f"parted mklabel failed: {r.stderr.strip()}")
+        _run_checked_command(
+            "mklabel",
+            [parted, "-s", dev, "mklabel", pt_label],
+            timeout=20,
+            partial_destructive=True,
+        )
 
         fs_parted = {
             "FAT": "fat16",
@@ -243,73 +426,203 @@ class DiskFormatter:
             "ext2": "ext2",
         }.get(filesystem, "fat32")
         align = "cylinder" if (fix_old_bios and pt_label == "msdos") else "optimal"
-        tail_mb = 2 if (fix_old_bios and pt_label == "msdos") or (uefi_ntfs_helper and filesystem.upper() == "NTFS") else 0
 
-        has_persistence = (
-            persistent_size_mb > 0
-            and device.size > (persistent_size_mb + 256 + tail_mb) * 1024 * 1024
-        )
+        expected_part_nums: list[int] = [1]
         if has_persistence:
             p1_end = f"-{persistent_size_mb + tail_mb}MiB"
             p2_end = f"-{tail_mb}MiB" if tail_mb else "100%"
-            subprocess.run([parted, "-s", "-a", align, dev, "mkpart", "primary", fs_parted, "1MiB", p1_end], capture_output=True, timeout=20)
-            subprocess.run([parted, "-s", "-a", align, dev, "mkpart", "primary", "ext4", p1_end, p2_end], capture_output=True, timeout=20)
+            _run_checked_command(
+                "mkpart_primary",
+                [parted, "-s", "-a", align, dev, "mkpart", "primary", fs_parted, "1MiB", p1_end],
+                timeout=20,
+                partial_destructive=True,
+            )
+            _run_checked_command(
+                "mkpart_persistence",
+                [parted, "-s", "-a", align, dev, "mkpart", "primary", "ext4", p1_end, p2_end],
+                timeout=20,
+                partial_destructive=True,
+            )
+            expected_part_nums.append(2)
         else:
             p1_end = f"-{tail_mb}MiB" if tail_mb else "100%"
-            subprocess.run([parted, "-s", "-a", align, dev, "mkpart", "primary", fs_parted, "1MiB", p1_end], capture_output=True, timeout=20)
+            _run_checked_command(
+                "mkpart_primary",
+                [parted, "-s", "-a", align, dev, "mkpart", "primary", fs_parted, "1MiB", p1_end],
+                timeout=20,
+                partial_destructive=True,
+            )
 
         if tail_mb:
-            subprocess.run([parted, "-s", "-a", "optimal", dev, "mkpart", "primary", "fat16", f"-{tail_mb}MiB", "100%"], capture_output=True, timeout=20)
+            _run_checked_command(
+                "mkpart_tail",
+                [parted, "-s", "-a", "optimal", dev, "mkpart", "primary", "fat16", f"-{tail_mb}MiB", "100%"],
+                timeout=20,
+                partial_destructive=True,
+            )
+            expected_part_nums.append(3 if has_persistence else 2)
 
         flag = "esp" if pt_label == "gpt" else "boot"
-        subprocess.run([parted, "-s", dev, "set", "1", flag, "on"], capture_output=True, timeout=15)
-        if shutil.which("partprobe"):
-            subprocess.run(["partprobe", dev], capture_output=True, timeout=15)
-        time.sleep(1.0)
+        _run_checked_command(
+            "set_flag",
+            [parted, "-s", dev, "set", "1", flag, "on"],
+            timeout=15,
+            partial_destructive=True,
+        )
 
-        part1 = f"{dev}{sep}1"
-        part2 = f"{dev}{sep}2"
-        cmd = linux_mkfs_command(part1, filesystem, label, cluster_size, quick_format)
-        if not cmd:
-            raise RuntimeError(f"Formatter tool for {filesystem} is not installed.")
-        fmt = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if fmt.returncode != 0:
-            raise RuntimeError(f"Format failed: {fmt.stderr.strip() or fmt.stdout.strip()}")
+        partprobe_bin = shutil.which("partprobe")
+        if partprobe_bin:
+            _run_checked_command(
+                "partprobe",
+                [partprobe_bin, dev],
+                timeout=15,
+                partial_destructive=True,
+            )
 
-        if has_persistence and os.path.exists(part2) and shutil.which("mkfs.ext4"):
-            p_lbl = (persistence_label or "writable")[:16]
-            subprocess.run(["mkfs.ext4", "-F", "-L", p_lbl, part2], capture_output=True, timeout=120)
+        # Verify actual on-disk partition table layout BEFORE invoking any mkfs
+        self._verify_linux_partition_table(
+            dev=dev,
+            parted=parted,
+            expected_pt_label=pt_label,
+            expected_part_nums=expected_part_nums,
+        )
+
+        _run_checked_command(
+            "mkfs_primary",
+            mkfs_cmd,
+            timeout=120,
+            partial_destructive=True,
+        )
+
+        if has_persistence:
+            p_lbl = sanitize_volume_label(persistence_label or "writable", "ext4")
+            _run_checked_command(
+                "mkfs_persistence",
+                ["mkfs.ext4", "-F", "-L", p_lbl, part2],
+                timeout=120,
+                partial_destructive=True,
+            )
             if p_lbl == "persistence":
                 tmp_p = Path(tempfile.mkdtemp(prefix="smartboot_pers_"))
                 try:
-                    if subprocess.run(["mount", part2, str(tmp_p)], capture_output=True, timeout=15).returncode == 0:
-                        (tmp_p / "persistence.conf").write_text("/ union\n", encoding="utf-8")
-                        subprocess.run(["umount", str(tmp_p)], capture_output=True, timeout=15)
+                    _run_checked_command(
+                        "mount_persistence",
+                        ["mount", part2, str(tmp_p)],
+                        timeout=15,
+                        partial_destructive=True,
+                    )
+                    (tmp_p / "persistence.conf").write_text("/ union\n", encoding="utf-8")
+                    _run_checked_command(
+                        "umount_persistence",
+                        ["umount", str(tmp_p)],
+                        timeout=15,
+                        partial_destructive=True,
+                    )
                 finally:
                     shutil.rmtree(tmp_p, ignore_errors=True)
-        elif tail_mb > 0 and not has_persistence and os.path.exists(part2):
+        elif tail_mb > 0 and not has_persistence:
+            tail_part = f"{dev}{sep}{expected_part_nums[-1]}"
             uefi_img = load_bytes_resource("uefi", "uefi-ntfs.img")
             if uefi_ntfs_helper and uefi_img and len(uefi_img) >= 512:
                 try:
-                    with open(part2, "wb") as p2_out:
-                        p2_out.write(uefi_img)
+                    with open(tail_part, "wb") as p2_out:
+                        view = memoryview(uefi_img)
+                        written = 0
+                        while written < len(view):
+                            n = p2_out.write(view[written:])
+                            if n <= 0:
+                                raise OSError("Short write writing UEFI:NTFS helper partition")
+                            written += n
                         p2_out.flush()
                         os.fsync(p2_out.fileno())
                     if log:
-                        log(f"Wrote UEFI:NTFS helper image ({len(uefi_img)} bytes) to {part2}.")
+                        log(f"Wrote UEFI:NTFS helper image ({len(uefi_img)} bytes) to {tail_part}.")
                 except OSError as exc:
-                    if log:
-                        log(f"Could not write UEFI:NTFS image to {part2}: {exc}")
+                    raise FormatCommandError(
+                        "write_uefi_ntfs",
+                        [tail_part],
+                        None,
+                        str(exc),
+                        partial_destructive=True,
+                    ) from exc
             else:
                 vfat = shutil.which("mkfs.vfat") or shutil.which("mkfs.fat")
                 if vfat:
-                    subprocess.run([vfat, "-F", "16", "-n", "UEFI_NTFS", part2], capture_output=True, timeout=30)
+                    _run_checked_command(
+                        "mkfs_tail",
+                        [vfat, "-F", "16", "-n", "UEFI_NTFS", tail_part],
+                        timeout=30,
+                        partial_destructive=True,
+                    )
 
         mount_dir = Path(tempfile.mkdtemp(prefix="smartboot_mnt_"))
-        mnt = subprocess.run(["mount", part1, str(mount_dir)], capture_output=True, text=True, timeout=20)
-        if mnt.returncode != 0:
-            raise RuntimeError(f"Formatted {part1}, but mount failed: {mnt.stderr.strip()}")
+        try:
+            _run_checked_command(
+                "mount_target",
+                ["mount", part1, str(mount_dir)],
+                timeout=20,
+                partial_destructive=True,
+            )
+        except Exception:
+            shutil.rmtree(mount_dir, ignore_errors=True)
+            raise
         return mount_dir
+
+    @staticmethod
+    def _verify_linux_partition_table(
+        *,
+        dev: str,
+        parted: str,
+        expected_pt_label: str,
+        expected_part_nums: list[int],
+    ) -> list[PartitionRecord]:
+        """Re-read partition map with `parted -m` and verify table label, numbers, offsets, and sizes."""
+        probe = _run_checked_command(
+            "verify_partition_table",
+            [parted, "-s", "-m", dev, "unit", "B", "print"],
+            timeout=15,
+            partial_destructive=True,
+        )
+        table_type, records = _parse_parted_machine_table(probe.stdout)
+        if table_type != expected_pt_label:
+            raise FormatCommandError(
+                "verify_partition_table",
+                [parted, "-s", "-m", dev, "unit", "B", "print"],
+                0,
+                f"Expected {expected_pt_label} partition table, found '{table_type or 'unknown'}'",
+                partial_destructive=True,
+            )
+        by_num = {rec.number: rec for rec in records}
+        missing = [n for n in expected_part_nums if n not in by_num]
+        if missing:
+            raise FormatCommandError(
+                "verify_partition_table",
+                [parted, "-s", "-m", dev, "unit", "B", "print"],
+                0,
+                f"Expected partition(s) {missing} missing on {dev}; present: {sorted(by_num.keys())}",
+                partial_destructive=True,
+            )
+        prev_end = -1
+        for num in expected_part_nums:
+            rec = by_num[num]
+            if rec.start_bytes < 0 or rec.size_bytes <= 0 or rec.end_bytes <= rec.start_bytes:
+                raise FormatCommandError(
+                    "verify_partition_table",
+                    [parted, "-s", "-m", dev, "unit", "B", "print"],
+                    0,
+                    f"Invalid geometry on partition {num}: start={rec.start_bytes}, size={rec.size_bytes}",
+                    partial_destructive=True,
+                )
+            if rec.start_bytes <= prev_end:
+                raise FormatCommandError(
+                    "verify_partition_table",
+                    [parted, "-s", "-m", dev, "unit", "B", "print"],
+                    0,
+                    f"Overlapping/out-of-order partition {num} at {rec.start_bytes} (prev end {prev_end})",
+                    partial_destructive=True,
+                )
+            prev_end = rec.end_bytes
+        return [by_num[n] for n in expected_part_nums]
 
     def _format_windows(
         self,
@@ -324,11 +637,17 @@ class DiskFormatter:
         fix_old_bios: bool = False,
         uefi_ntfs_helper: bool = False,
         log: Optional[Callable[[str], None]] = None,
+        *,
+        expected_identity: CanonicalDiskIdentity | None = None,
     ) -> Path:
-        m = re.search(r"PHYSICALDRIVE(\d+)", device.device_id, re.IGNORECASE)
-        if not m:
+        canonical = assert_safe_target_device(
+            device,
+            expected_identity=expected_identity,
+            platform_override="win32",
+        )
+        disk_num = canonical.disk_number
+        if disk_num is None:
             raise ValueError(f"Cannot extract disk number from {device.device_id}")
-        disk_num = int(m.group(1))
         script, need_helper = windows_diskpart_script(
             disk_num=disk_num,
             device_size=device.size,
@@ -344,26 +663,48 @@ class DiskFormatter:
         )
         if log:
             log(f"Running diskpart on Disk {disk_num} ({filesystem})…")
-        res = subprocess.run(
+        res = _run_checked_command(
+            "diskpart",
             ["diskpart"],
-            input=script,
-            capture_output=True,
-            text=True,
+            input_text=script,
             timeout=300,
+            partial_destructive=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        if res.returncode != 0:
-            raise RuntimeError(f"diskpart failed: {res.stderr.strip() or res.stdout.strip()}")
+        if "DiskPart has encountered an error" in (res.stdout or ""):
+            raise FormatCommandError(
+                "diskpart",
+                ["diskpart"],
+                res.returncode,
+                res.stdout.strip(),
+                partial_destructive=True,
+            )
 
         ps = f"(Get-Partition -DiskNumber {disk_num} -PartitionNumber 1 | Select-Object -First 1).DriveLetter"
-        dl = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=15)
+        dl = _run_checked_command(
+            "query_drive_letter",
+            ["powershell", "-NoProfile", "-Command", ps],
+            timeout=15,
+            partial_destructive=True,
+        )
         letter = dl.stdout.strip()
         if not letter:
-            raise RuntimeError("diskpart formatted the drive but no drive letter was assigned.")
+            raise FormatCommandError(
+                "query_drive_letter",
+                ["powershell", ps],
+                0,
+                "diskpart formatted the drive but no drive letter was assigned.",
+                partial_destructive=True,
+            )
 
         if need_helper and uefi_ntfs_helper:
             helper_ps = f"(Get-Partition -DiskNumber {disk_num} | Select-Object -Last 1).DriveLetter"
-            hdl = subprocess.run(["powershell", "-NoProfile", "-Command", helper_ps], capture_output=True, text=True, timeout=15)
+            hdl = _run_checked_command(
+                "query_helper_letter",
+                ["powershell", "-NoProfile", "-Command", helper_ps],
+                timeout=15,
+                partial_destructive=True,
+            )
             h_letter = hdl.stdout.strip()
             if h_letter and h_letter != letter:
                 _populate_uefi_helper_dir(Path(f"{h_letter}:\\"), log)
@@ -380,9 +721,16 @@ class DiskFormatter:
         fix_old_bios: bool = False,
         uefi_ntfs_helper: bool = False,
         log: Optional[Callable[[str], None]] = None,
+        *,
+        expected_identity: CanonicalDiskIdentity | None = None,
     ) -> Path:
+        canonical = assert_safe_target_device(
+            device,
+            expected_identity=expected_identity,
+            platform_override="darwin",
+        )
         cmd, has_helper = darwin_diskutil_command(
-            device_id=device.device_id,
+            device_id=canonical.canonical_disk,
             device_size=device.size,
             scheme=scheme,
             filesystem=filesystem,
@@ -393,10 +741,8 @@ class DiskFormatter:
             uefi_ntfs_helper=uefi_ntfs_helper,
         )
         if log:
-            log(f"Formatting {device.device_id} via diskutil…")
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if res.returncode != 0:
-            raise RuntimeError(f"diskutil failed: {res.stderr.strip()}")
+            log(f"Formatting {canonical.canonical_disk} via diskutil…")
+        _run_checked_command("diskutil", cmd, timeout=180, partial_destructive=True)
         if has_helper and uefi_ntfs_helper and Path("/Volumes/UEFI_NTFS").is_dir():
             _populate_uefi_helper_dir(Path("/Volumes/UEFI_NTFS"), log)
         return Path(f"/Volumes/{label}")
@@ -406,7 +752,6 @@ def _populate_uefi_helper_dir(helper_root: Path, log: Optional[Callable[[str], N
     """Populate a mounted FAT16/FAT12 UEFI:NTFS helper volume from SmartBoot resources."""
     efi_boot = helper_root / "EFI" / "BOOT"
     efi_boot.mkdir(parents=True, exist_ok=True)
-    # Extract PE32+ EFI stubs and startup.nsh from res/uefi/build_uefi_ntfs / startup.nsh
     try:
         from res.uefi.build_uefi_ntfs import _build_pe_efi_binary  # type: ignore[import-not-found]
 

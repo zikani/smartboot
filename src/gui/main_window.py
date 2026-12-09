@@ -52,7 +52,12 @@ from gui.settings import AppSettings, SettingsStore
 from gui.worker import DeviceScanThread, IsoProbeThread, WriteThread
 from imaging.compressed import build_vhd_footer
 from imaging.iso import ImageInfo
-from imaging.writer import ImageWriter, WindowsCustomizeOptions, WriteRequest
+from imaging.writer import (
+    DESTRUCTIVE_BAD_BLOCK_TOKEN,
+    ImageWriter,
+    WindowsCustomizeOptions,
+    WriteRequest,
+)
 from usb.devices import UsbDevice, format_size
 
 
@@ -636,17 +641,26 @@ class MainWindow(QMainWindow):
         self.chk_quick_format.setChecked(True)
         self.chk_extended_label = QCheckBox("Create extended label and icon files")
         self.chk_extended_label.setChecked(True)
-        self.chk_verify = QCheckBox("Verify written image / files (SHA-256 read-back)")
+        self.chk_verify = QCheckBox("Verify written files against source (SHA-256 / DD compare)")
 
         bb_row = QHBoxLayout()
-        self.chk_bad_blocks = QCheckBox("Check device for bad blocks")
+        self.chk_bad_blocks = QCheckBox("Check device for bad blocks (read-only by default)")
         self.bad_passes_combo = QComboBox()
         for p in (1, 2, 3, 4):
             self.bad_passes_combo.addItem(f"{p} pass" if p == 1 else f"{p} passes", p)
+        self.bad_mode_combo = QComboBox()
+        self.bad_mode_combo.addItem("Read-only scan (Safe)", "read_only")
+        self.bad_mode_combo.addItem("Destructive write test (Erases all data)", "destructive_write")
+        self.bad_mode_combo.setToolTip(
+            "Read-only checks readable sectors safely. Destructive write test overwrites every sector and cannot restore original data."
+        )
         self.bad_passes_combo.setEnabled(False)
+        self.bad_mode_combo.setEnabled(False)
         self.chk_bad_blocks.toggled.connect(self.bad_passes_combo.setEnabled)
+        self.chk_bad_blocks.toggled.connect(self.bad_mode_combo.setEnabled)
         bb_row.addWidget(self.chk_bad_blocks)
-        bb_row.addWidget(self.bad_passes_combo, 1)
+        bb_row.addWidget(self.bad_passes_combo)
+        bb_row.addWidget(self.bad_mode_combo, 1)
 
         af_lay.addWidget(self.chk_quick_format)
         af_lay.addWidget(self.chk_extended_label)
@@ -1086,6 +1100,23 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Ok:
             return
 
+        bad_block_mode = str(self.bad_mode_combo.currentData() or "read_only")
+        bad_block_confirm = ""
+        if self.chk_bad_blocks.isChecked() and bad_block_mode == "destructive_write":
+            bb_answer = QMessageBox.critical(
+                self,
+                "Confirm Destructive Bad-Block Write Test",
+                f"You selected the DESTRUCTIVE write-read-verify test on '{device.label()}'.\n\n"
+                "This test overwrites every sector on the device with test patterns. "
+                "Original sector contents are permanently destroyed and CANNOT be restored.\n\n"
+                "Do you want to proceed with the destructive write test?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if bb_answer != QMessageBox.StandardButton.Yes:
+                return
+            bad_block_confirm = DESTRUCTIVE_BAD_BLOCK_TOKEN
+
         self._cancel.clear()
         self.progress.setValue(0)
         self._set_busy(True)
@@ -1107,6 +1138,8 @@ class MainWindow(QMainWindow):
             extended_label_icon=self.chk_extended_label.isChecked(),
             bad_block_check=self.chk_bad_blocks.isChecked(),
             bad_block_passes=int(self.bad_passes_combo.currentData() or 1),
+            bad_block_mode=bad_block_mode,
+            bad_block_destructive_confirm=bad_block_confirm,
             write_mode=write_mode,
             windows_image_option=str(self.image_option_combo.currentData() or "Standard Windows installation"),
             windows_customize=win_custom,

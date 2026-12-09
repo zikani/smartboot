@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import gzip
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -20,9 +23,11 @@ _TEST_QT_APP = None
 from bootloader.installer import BootloaderInstaller, build_mbr_boot_code, validate_pe_efi_binary
 from gui.settings import AppSettings, SettingsStore
 from imaging.compressed import build_vhd_footer, is_compressed_image, open_image_stream
-from imaging.device import detect_device_locks, release_device_locks
+from imaging.device import DeviceError, LinuxDeviceBackend, detect_device_locks, release_device_locks
 from imaging.downloader import OFFICIAL_ISO_CATALOG, download_image_file
 from imaging.formatter import (
+    DiskFormatter,
+    FormatCommandError,
     build_minimal_ico,
     darwin_diskutil_command,
     linux_mkfs_command,
@@ -31,10 +36,14 @@ from imaging.formatter import (
     write_extended_label_files,
 )
 from imaging.iso import ImageKind, compute_checksums, extract_iso_python, probe_image
+from imaging.safety import UnsafeTargetError, assert_safe_target_device
 from imaging.writer import (
+    DESTRUCTIVE_BAD_BLOCK_TOKEN,
     ImageWriter,
     WindowsCustomizeOptions,
+    WriteCancelled,
     WriteRequest,
+    _run_cancellable,
     build_autounattend_xml,
     verify_written_tree,
     write_wtg_san_policy,
@@ -377,7 +386,7 @@ class TestSmartBootFeatures(unittest.TestCase):
         self.assertEqual(cmd[:3], ["diskutil", "partitionDisk", "/dev/disk2"])
         self.assertIn("UEFI_NTFS", cmd)
 
-        # Write-read-verify pattern scan on backing file (passes 0x00, 0xFF, 0x55, 0xAA)
+        # Write-read-verify pattern scan on backing file requires explicit destructive confirmation (SB-04)
         with tempfile.TemporaryDirectory() as tmp:
             backing = Path(tmp) / "usb_backing.img"
             backing.write_bytes(b"\x11" * (64 * 1024))
@@ -389,11 +398,13 @@ class TestSmartBootFeatures(unittest.TestCase):
                 progress=lambda _: None,
                 log=logs.append,
                 cancel=threading.Event(),
+                destructive=True,
+                confirmation_token=DESTRUCTIVE_BAD_BLOCK_TOKEN,
             )
-            self.assertTrue(any("write-read-verify" in line for line in logs))
+            self.assertTrue(any("DESTRUCTIVE write-read-verify" in line for line in logs))
             self.assertEqual(backing.read_bytes(), b"\xFF" * (64 * 1024))
 
-            # Pre-format MBR/GPT zero wipe helper
+            # Pre-format MBR/GPT zero wipe helper with verification (SB-05)
             backing.write_bytes(b"\xAA" * (2 * 1024 * 1024))
             ok_wipe = zero_mbr_gpt_sectors(UsbDevice(str(backing), "Loop", 2 * 1024 * 1024), logs.append)
             self.assertTrue(ok_wipe)
@@ -505,6 +516,377 @@ class TestSmartBootFeatures(unittest.TestCase):
         # Device lock detection helper returns cleanly
         locks = detect_device_locks(UsbDevice("/dev/nonexistent_smartboot", "Test", 1024**3), ROOT)
         self.assertIsInstance(locks, list)
+
+    def test_sb01_canonical_system_disk_protection(self) -> None:
+        writer = ImageWriter(BootloaderInstaller(ROOT))
+
+        # Parameterized Linux OS/boot/EFI fixtures across NVMe, MMC, SATA, virtio, plus symlink & dm mapper
+        linux_cases = [
+            ("/dev/nvme0n1", [("/dev/nvme0n1p2", "/"), ("/dev/nvme0n1p1", "/boot/efi")], {}),
+            ("/dev/nvme0n1p1", [("/dev/nvme0n1p2", "/")], {}),
+            ("/dev/mmcblk0", [("/dev/mmcblk0p2", "/"), ("/dev/mmcblk0p1", "/boot")], {}),
+            ("/dev/sdb", [("/dev/sdb1", "/"), ("/dev/sda1", "/media/usb")], {}),
+            ("/dev/vda", [("/dev/vda2", "/"), ("/dev/vda1", "/efi")], {}),
+            ("/dev/disk/by-id/usb-os-root", [("/dev/nvme0n1p2", "/")], {"/dev/disk/by-id/usb-os-root": "/dev/nvme0n1"}),
+            ("/dev/mapper/cryptroot", [("/dev/mapper/cryptroot", "/")], {"lsblk": {"/dev/mapper/cryptroot": ["/dev/nvme0n1"]}}),
+            ("/dev/mapper/ambig", [("/dev/nvme0n1p1", "/")], {"lsblk": {"/dev/mapper/ambig": ["/dev/sdc", "/dev/sdd"]}}),
+        ]
+        for candidate, mounts, extra in linux_cases:
+            reals = {k: v for k, v in extra.items() if k != "lsblk"}
+            lsblk_map = extra.get("lsblk", {})
+            with (
+                mock.patch("imaging.safety._read_proc_mounts", return_value=mounts),
+                mock.patch("imaging.safety._realpath", side_effect=lambda p, m=reals: m.get(p, p)),
+                mock.patch("imaging.safety._lsblk_parents", side_effect=lambda p, lm=lsblk_map: lm.get(p, [])),
+                mock.patch("subprocess.run") as mock_sub,
+                mock.patch("os.open") as mock_open,
+            ):
+                with self.assertRaises((UnsafeTargetError, ValueError), msg=f"Should refuse {candidate}"):
+                    writer.run(
+                        WriteRequest(
+                            image=Path(__file__),
+                            device=UsbDevice(candidate, "Disk", 256 * 1024**3),
+                            scheme="mbr",
+                        ),
+                        lambda _: None,
+                        lambda _: None,
+                        threading.Event(),
+                    )
+                with self.assertRaises((UnsafeTargetError, ValueError)):
+                    LinuxDeviceBackend(UsbDevice(candidate, "Disk", 256 * 1024**3)).open()
+                with self.assertRaises((UnsafeTargetError, ValueError)):
+                    DiskFormatter("linux").format_device(
+                        UsbDevice(candidate, "Disk", 256 * 1024**3),
+                        "mbr",
+                        "FAT32",
+                        "TEST",
+                    )
+                mock_sub.assert_not_called()
+                mock_open.assert_not_called()
+
+        # Windows non-zero PhysicalDriveN backing OS drive
+        with mock.patch("imaging.safety._win32_volume_disk_numbers", return_value=[2]), mock.patch(
+            "imaging.safety._powershell_windows_system_disks", return_value=[2]
+        ):
+            with self.assertRaises(UnsafeTargetError):
+                assert_safe_target_device(UsbDevice(r"\\.\PhysicalDrive2", "WinOS", 512 * 1024**3), platform_override="win32")
+
+        # macOS APFS OS disk /dev/disk1 (non-disk0)
+        with mock.patch(
+            "imaging.safety._diskutil_info_plist",
+            return_value={"WholeDisk": True, "ParentWholeDisk": "disk1", "APFSPhysicalStores": [{"APFSPhysicalStore": "disk1s2"}]},
+        ):
+            with self.assertRaises(UnsafeTargetError):
+                assert_safe_target_device(UsbDevice("/dev/disk1", "MacOS", 512 * 1024**3), platform_override="darwin")
+
+        # Mid-run identity change detection
+        with mock.patch("imaging.safety._read_proc_mounts", return_value=[("/dev/nvme0n1p1", "/")]):
+            initial = assert_safe_target_device(UsbDevice("/dev/sdb", "USB", 8 * 1024**3), platform_override="linux")
+            with mock.patch("imaging.safety._realpath", return_value="/dev/sdc"):
+                with self.assertRaises(UnsafeTargetError):
+                    assert_safe_target_device(
+                        UsbDevice("/dev/sdb", "USB", 8 * 1024**3),
+                        expected_identity=initial,
+                        platform_override="linux",
+                    )
+
+    def test_sb02_linux_open_order_and_wipefs_failure(self) -> None:
+        from types import SimpleNamespace
+
+        dev = UsbDevice("/dev/sdb", "Removable USB", 8 * 1024**3)
+        fake_sdb_stat = SimpleNamespace(st_mode=0o060660, st_rdev=os.makedev(8, 16), st_size=8 * 1024**3)
+        fake_nvme_stat = SimpleNamespace(st_mode=0o060660, st_rdev=os.makedev(259, 0), st_size=256 * 1024**3)
+
+        real_stat = os.stat
+
+        def _fake_stat(path, *args, **kwargs):
+            if str(path) == "/dev/sdb":
+                return fake_sdb_stat
+            if "nvme0n1" in str(path):
+                return fake_nvme_stat
+            return real_stat(path, *args, **kwargs)
+
+        # 1. PermissionError on open MUST NEVER run wipefs or umount
+        with (
+            mock.patch("sys.platform", "linux"),
+            mock.patch("imaging.safety._read_proc_mounts", return_value=[("/dev/nvme0n1p1", "/")]),
+            mock.patch("imaging.safety._stat_path", side_effect=_fake_stat),
+            mock.patch("imaging.device.get_mounted_sources_for_disk", return_value=[]),
+            mock.patch("os.stat", side_effect=_fake_stat),
+            mock.patch("os.open", side_effect=PermissionError("denied")),
+            mock.patch("subprocess.run") as mock_sub,
+        ):
+            with self.assertRaises(DeviceError):
+                LinuxDeviceBackend(dev).open()
+            destructive_calls = [
+                c.args[0]
+                for c in mock_sub.call_args_list
+                if os.path.basename(c.args[0][0]) != "lsblk"
+            ]
+            self.assertEqual(destructive_calls, [])
+
+        # 2. Exclusive open precedes wipefs, and wipefs failure closes fd and aborts BEFORE writes
+        call_order: list[str] = []
+
+        def _fake_open(path, flags, *args):
+            call_order.append(f"open:{flags & getattr(os, 'O_EXCL', 0)}")
+            return 77
+
+        def _fake_sub(argv, **kwargs):
+            exe = os.path.basename(argv[0])
+            if exe == "lsblk":
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            call_order.append(f"cmd:{exe}")
+            return subprocess.CompletedProcess(argv, 1, "", "wipefs IO error")
+
+        with (
+            mock.patch("sys.platform", "linux"),
+            mock.patch("imaging.safety._read_proc_mounts", return_value=[("/dev/nvme0n1p1", "/")]),
+            mock.patch("imaging.safety._stat_path", side_effect=_fake_stat),
+            mock.patch("imaging.device.get_mounted_sources_for_disk", return_value=[]),
+            mock.patch("os.stat", side_effect=_fake_stat),
+            mock.patch("os.fstat", return_value=fake_sdb_stat),
+            mock.patch("imaging.device._query_fd_size_bytes", return_value=8 * 1024**3),
+            mock.patch("os.open", side_effect=_fake_open),
+            mock.patch("os.close") as mock_close,
+            mock.patch("shutil.which", side_effect=lambda n: f"/sbin/{n}"),
+            mock.patch("subprocess.run", side_effect=_fake_sub),
+        ):
+            backend = LinuxDeviceBackend(dev)
+            with self.assertRaises(DeviceError):
+                backend.open()
+            self.assertEqual(call_order[0].split(":")[0], "open")
+            self.assertIn("cmd:wipefs", call_order)
+            self.assertLess(call_order.index(call_order[0]), call_order.index("cmd:wipefs"))
+            mock_close.assert_called_with(77)
+            self.assertIsNone(backend._fd)
+
+    def test_sb03_checked_formatter_and_partition_map_verify(self) -> None:
+        dev = UsbDevice("/dev/sdb", "Removable USB", 8 * 1024**3)
+        good_parted_m = (
+            "BYT;\n"
+            "/dev/sdb:8589934592B:scsi:512:512:msdos:USB Flash:;\n"
+            "1:1048576B:8589934591B:8588886016B:fat32::boot;\n"
+        )
+
+        # Fail each prerequisite/command independently and verify no subsequent command runs
+        fail_stages = [
+            "umount",
+            "wipefs",
+            "dd",
+            "mklabel",
+            "mkpart",
+            "set",
+            "partprobe",
+            "print",
+            "mkfs.vfat",
+        ]
+        for target_fail in fail_stages:
+            executed: list[str] = []
+
+            def _runner(argv, **kwargs):
+                line = " ".join(argv)
+                executed.append(line)
+                if target_fail in argv[0] or f" {target_fail} " in f" {line} ":
+                    return subprocess.CompletedProcess(argv, 2, "", f"forced fail at {target_fail}")
+                if "print" in argv and "-m" in argv:
+                    return subprocess.CompletedProcess(argv, 0, good_parted_m, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            mounts_list = [("/dev/nvme0n1p1", "/")] + ([("/dev/sdb1", "/mnt/usb")] if target_fail == "umount" else [])
+            with (
+                mock.patch("imaging.safety._read_proc_mounts", return_value=mounts_list),
+                mock.patch("imaging.formatter.get_mounted_sources_for_disk", return_value=["/dev/sdb1"] if target_fail == "umount" else []),
+                mock.patch("os.path.exists", return_value=True),
+                mock.patch("shutil.which", side_effect=lambda n: f"/sbin/{n}"),
+                mock.patch("subprocess.run", side_effect=_runner),
+            ):
+                with self.assertRaises(FormatCommandError, msg=f"Stage {target_fail} should abort"):
+                    DiskFormatter("linux").format_device(
+                        dev,
+                        "mbr",
+                        "FAT32",
+                        "USB",
+                        quick_format=False,
+                    )
+                self.assertEqual(len(executed), len(set(executed)) if target_fail == executed[-1] else len(executed))
+                # Ensure failure stopped immediately on matching stage (nothing ran after)
+                self.assertTrue(
+                    target_fail in executed[-1] or f" {target_fail} " in f" {executed[-1]} ",
+                    f"Unexpected extra commands ran after {target_fail}: {executed}",
+                )
+
+        # Bad/empty/mismatched partition table must abort BEFORE mkfs runs
+        executed_mkfs_check: list[str] = []
+
+        def _bad_table_runner(argv, **kwargs):
+            executed_mkfs_check.append(" ".join(argv))
+            if "print" in argv and "-m" in argv:
+                return subprocess.CompletedProcess(argv, 0, "BYT;\n/dev/sdb:8589934592B:scsi:512:512:gpt:USB:;\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (
+            mock.patch("imaging.safety._read_proc_mounts", return_value=[("/dev/nvme0n1p1", "/")]),
+            mock.patch("imaging.formatter.get_mounted_sources_for_disk", return_value=[]),
+            mock.patch("os.path.exists", return_value=True),
+            mock.patch("shutil.which", side_effect=lambda n: f"/sbin/{n}"),
+            mock.patch("subprocess.run", side_effect=_bad_table_runner),
+        ):
+            with self.assertRaises(FormatCommandError):
+                DiskFormatter("linux").format_device(dev, "mbr", "FAT32", "USB")
+            self.assertFalse(any("mkfs" in cmd for cmd in executed_mkfs_check))
+
+        # Missing executable fails cleanly before any destructive command
+        with (
+            mock.patch("imaging.safety._read_proc_mounts", return_value=[("/dev/nvme0n1p1", "/")]),
+            mock.patch("os.path.exists", return_value=True),
+            mock.patch("shutil.which", return_value=None),
+            mock.patch("subprocess.run") as mock_sub,
+        ):
+            with self.assertRaises(RuntimeError):
+                DiskFormatter("linux").format_device(dev, "mbr", "FAT32", "USB")
+            mock_sub.assert_not_called()
+
+        # Short command timeout aborts immediately
+        with (
+            mock.patch("imaging.safety._read_proc_mounts", return_value=[("/dev/nvme0n1p1", "/")]),
+            mock.patch("imaging.formatter.get_mounted_sources_for_disk", return_value=[]),
+            mock.patch("os.path.exists", return_value=True),
+            mock.patch("shutil.which", side_effect=lambda n: f"/sbin/{n}"),
+            mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["wipefs"], 1)),
+        ):
+            with self.assertRaises(FormatCommandError):
+                DiskFormatter("linux").format_device(dev, "mbr", "FAT32", "USB")
+
+    def test_sb04_bad_block_scan_safety_and_cancel_offset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backing = Path(tmp) / "usb_backing.img"
+            original = b"\x5A" * (1024 * 1024)
+            backing.write_bytes(original)
+            dev = UsbDevice(str(backing), "Loop", len(original))
+            writer = ImageWriter(BootloaderInstaller(ROOT))
+            logs: list[str] = []
+
+            # Default scan MUST be read-only and never modify original bytes
+            writer._run_bad_block_scan(dev, 1, lambda _: None, logs.append, threading.Event())
+            self.assertEqual(backing.read_bytes(), original)
+            self.assertTrue(any("non-destructive read-only" in line for line in logs))
+
+            # Destructive write test MUST fail without confirmation token
+            with self.assertRaises((UnsafeTargetError, ValueError)):
+                writer._run_bad_block_scan(
+                    dev,
+                    1,
+                    lambda _: None,
+                    logs.append,
+                    threading.Event(),
+                    destructive=True,
+                    confirmation_token="WRONG",
+                )
+            self.assertEqual(backing.read_bytes(), original)
+
+            # Cancellation after first 512 KiB chunk reports exact last completed offset
+            cancel_ev = threading.Event()
+
+            def _cancel_after_first(pct: int) -> None:
+                if pct > 0:
+                    cancel_ev.set()
+
+            with self.assertRaises(WriteCancelled) as ctx:
+                writer._run_bad_block_scan(dev, 1, _cancel_after_first, logs.append, cancel_ev)
+            self.assertEqual(ctx.exception.last_offset, 512 * 1024)
+            self.assertIn("524288", str(ctx.exception))
+
+    def test_sb05_zero_mbr_gpt_short_write_and_readback_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backing = Path(tmp) / "wipe_test.img"
+            backing.write_bytes(b"\xAA" * (2 * 1024 * 1024))
+            dev = UsbDevice(str(backing), "Loop", 2 * 1024 * 1024)
+            logs: list[str] = []
+
+            # Short/zero write must fail and emit no success message
+            with mock.patch("imaging.writer.os.write", return_value=0):
+                self.assertFalse(zero_mbr_gpt_sectors(dev, logs.append))
+            self.assertFalse(any("Zeroed and verified" in m for m in logs))
+
+            # Verification read-back mismatch (stale non-zero bytes) must fail
+            logs.clear()
+            with mock.patch("imaging.writer._read_exact_fd", return_value=b"\xFF" * (1024 * 1024)):
+                self.assertFalse(zero_mbr_gpt_sectors(dev, logs.append))
+            self.assertFalse(any("Zeroed and verified" in m for m in logs))
+
+    def test_sb06_source_to_target_integrity_and_additional_risks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "test.iso"
+            _make_minimal_iso(iso, label="VERIFY_TEST")
+            out_dir = Path(tmp) / "mnt"
+            manifest: dict[str, str] = {}
+            ok, _ = extract_iso_python(iso, out_dir, manifest_out=manifest)
+            self.assertTrue(ok)
+            count, _ = verify_written_tree(out_dir, expected_hashes=manifest, require_manifest=True)
+            self.assertEqual(count, 1)
+
+            # Corrupt 1 byte on destination file -> verification MUST fail against source manifest
+            readme = out_dir / "README.TXT"
+            corrupted = bytearray(readme.read_bytes())
+            corrupted[0] ^= 0x01
+            readme.write_bytes(bytes(corrupted))
+            with self.assertRaises(ValueError):
+                verify_written_tree(out_dir, expected_hashes=manifest, require_manifest=True)
+
+            # Cooperative subprocess cancellation terminates long subprocess promptly
+            cancel_ev = threading.Event()
+            threading.Timer(0.15, cancel_ev.set).start()
+            with self.assertRaises(WriteCancelled):
+                _run_cancellable([sys.executable, "-c", "import time; time.sleep(30)"], cancel=cancel_ev, timeout=30)
+
+            # Windows To Go bcdboot non-zero return code fails instead of logging success
+            writer = ImageWriter(BootloaderInstaller(ROOT))
+            fake_iso = Path(tmp) / "win_dummy.iso"
+            _make_minimal_iso(fake_iso, label="WIN11", win=True)
+            wtg_logs: list[str] = []
+
+            def _fake_wtg_extract(iso_path, dest_dir, progress, log, cancel, manifest_out=None):
+                (dest_dir / "sources").mkdir(parents=True, exist_ok=True)
+                (dest_dir / "sources" / "install.wim").write_bytes(b"WIM")
+
+            def _fake_which(name):
+                if name in ("wimlib-imagex", "bcdboot"):
+                    return f"/usr/bin/{name}"
+                return shutil.which(name) if name == os.path.basename(sys.executable) else None
+
+            def _fake_cancellable(cmd, **kwargs):
+                exe = os.path.basename(cmd[0])
+                if exe == "wimlib-imagex":
+                    win_target = Path(cmd[3]) / "Windows"
+                    win_target.mkdir(parents=True, exist_ok=True)
+                    return subprocess.CompletedProcess(cmd, 0, "applied", "")
+                return subprocess.CompletedProcess(cmd, 5, "", "bcdboot failure")
+
+            mnt_stage = Path(tmp) / "wtg_mnt"
+            mnt_stage.mkdir()
+            with (
+                mock.patch.object(writer, "_extract_iso_to_mount", side_effect=_fake_wtg_extract),
+                mock.patch("shutil.which", side_effect=_fake_which),
+                mock.patch("imaging.writer._run_cancellable", side_effect=_fake_cancellable),
+            ):
+                with self.assertRaises(RuntimeError):
+                    writer._deploy_windows_to_go(fake_iso, mnt_stage, lambda _: None, wtg_logs.append, threading.Event())
+            self.assertFalse(any("Configured Windows To Go" in l for l in wtg_logs))
+
+        # Busy umount failure reported cleanly in release_device_locks
+        with (
+            mock.patch("sys.platform", "linux"),
+            mock.patch("imaging.device.assert_safe_target_device") as mock_safe,
+            mock.patch("os.path.exists", return_value=True),
+            mock.patch("imaging.device.get_mounted_sources_for_disk", return_value=["/dev/sdb1"]),
+            mock.patch("shutil.which", side_effect=lambda n: f"/bin/{n}" if n == "umount" else None),
+            mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["umount"], 32, "", "target is busy")),
+        ):
+            mock_safe.return_value = mock.MagicMock(canonical_disk="/dev/sdb", disk_number=None)
+            released, details = release_device_locks(UsbDevice("/dev/sdb", "USB", 8 * 1024**3), ROOT)
+            self.assertEqual(released, 0)
+            self.assertTrue(any("busy" in d.lower() for d in details))
 
 
 if __name__ == "__main__":
