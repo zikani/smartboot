@@ -7,7 +7,7 @@ import path from "node:path";
 const DISPLAY = ":99";
 const SCREEN_GEOMETRY = "1024x768x24";
 const VNC_PORT = Number(process.env.VNC_PORT || "5900");
-const WEB_PORT = Number(process.env.PORT || "3000");
+const WEB_PORT = Number(process.env.DEFAULT_APP_PORT || "3000");
 
 const children = [];
 let shuttingDown = false;
