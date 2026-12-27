@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, Optional
 
 
-COMPRESSED_EXTENSIONS = (".gz", ".xz", ".bz2", ".zst", ".zip", ".vhd")
+COMPRESSED_EXTENSIONS = (".gz", ".xz", ".bz2", ".zst", ".zip", ".vhd", ".vhdx", ".7z")
 
 
 def is_compressed_image(path: Path) -> bool:
@@ -94,7 +94,7 @@ class _BoundedBinaryReader:
 
 @contextlib.contextmanager
 def open_image_stream(path: Path) -> Iterator[tuple[BinaryIO, int]]:
-    """Open an uncompressed, compressed, or Fixed VHD image stream yielding (file_obj, known_size_or_0)."""
+    """Open an uncompressed, compressed (.gz/.bz2/.xz/.zst/.zip/.7z), or VHD/VHDX image stream."""
     ext = path.suffix.lower()
     if ext == ".gz":
         with gzip.open(path, "rb") as gz:
@@ -139,6 +139,62 @@ def open_image_stream(path: Path) -> Iterator[tuple[BinaryIO, int]]:
                     yield _BoundedBinaryReader(raw, fsize - 512), fsize - 512  # type: ignore[misc]
                     return
             yield raw, fsize
+        return
+    if ext == ".vhdx":
+        from imaging.containers import inspect_vhdx
+
+        vhdx_info = inspect_vhdx(path)
+        qemu_img = shutil.which("qemu-img")
+        if qemu_img:
+            proc = subprocess.Popen(
+                [qemu_img, "convert", "-f", "vhdx", "-O", "raw", str(path), "-"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            normal_exit = False
+            try:
+                assert proc.stdout is not None
+                yield proc.stdout, vhdx_info.virtual_disk_size  # type: ignore[misc]
+                normal_exit = True
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                elif normal_exit and proc.returncode not in (0, None):
+                    err = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+                    raise RuntimeError(f"qemu-img VHDX conversion failed (exit {proc.returncode}): {err}")
+            return
+        raise RuntimeError(
+            "Streaming .vhdx disk images requires 'qemu-img' in PATH (metadata inspection works natively)."
+        )
+    if ext == ".7z":
+        from imaging.containers import list_7z_members, pick_primary_7z_member
+
+        members = list_7z_members(path)
+        target = pick_primary_7z_member(members)
+        if not target:
+            raise ValueError(f"No image file found inside 7z archive: {path.name}")
+        sevenz = shutil.which("7z") or shutil.which("7zz")
+        if sevenz:
+            cmd = [sevenz, "x", "-so", str(path), target]
+        else:
+            bsdtar = shutil.which("bsdtar")
+            if not bsdtar:
+                raise RuntimeError("Streaming .7z archives requires '7z', '7zz', or 'bsdtar' installed in PATH.")
+            cmd = [bsdtar, "-xOf", str(path), target]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        normal_exit = False
+        try:
+            assert proc.stdout is not None
+            yield proc.stdout, 0  # type: ignore[misc]
+            normal_exit = True
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            elif normal_exit and proc.returncode not in (0, None):
+                err = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+                raise RuntimeError(f"7z extraction failed (exit {proc.returncode}): {err}")
         return
     if ext == ".zip":
         with zipfile.ZipFile(path, "r") as zf:

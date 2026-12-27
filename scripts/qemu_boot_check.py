@@ -40,6 +40,9 @@ _BOOT_SUCCESS_MARKERS = (
     "ubuntu",
     "debian",
     "windows boot manager",
+    "uefi:ntfs",
+    "uefi-ntfs",
+    "ntfs",
 )
 
 _BOOT_FAILURE_MARKERS = (

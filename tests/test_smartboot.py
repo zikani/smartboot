@@ -567,15 +567,49 @@ class TestSmartBootFeatures(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 dest = Path(tmp) / "test.iso"
+                # Default download mode MUST reject plain HTTP
+                with self.assertRaises(ValueError):
+                    download_image_file(f"http://127.0.0.1:{port}/test.iso", dest)
+
+                import hashlib
+
+                expected_digest = hashlib.sha256(payload).hexdigest()
+                sha_meta: dict[str, str] = {}
                 seen_progress: list[tuple[int, int]] = []
                 out = download_image_file(
                     f"http://127.0.0.1:{port}/test.iso",
                     dest,
                     progress_cb=lambda d, tot: seen_progress.append((d, tot)),
+                    allow_http=True,
+                    expected_sha256=expected_digest,
+                    sha256_out=sha_meta,
                 )
                 self.assertEqual(out.read_bytes(), payload)
+                self.assertEqual(sha_meta.get("sha256"), expected_digest)
+                self.assertEqual(sha_meta.get("verified"), "true")
                 self.assertGreater(len(seen_progress), 0)
                 self.assertEqual(seen_progress[-1], (len(payload), len(payload)))
+
+                # Mismatched SHA-256 MUST fail and leave no .part or output file
+                bad_dest = Path(tmp) / "bad.iso"
+                with self.assertRaises(ValueError):
+                    download_image_file(
+                        f"http://127.0.0.1:{port}/test.iso",
+                        bad_dest,
+                        allow_http=True,
+                        expected_sha256="0" * 64,
+                    )
+                self.assertFalse(bad_dest.exists())
+                self.assertFalse(bad_dest.with_name(f".{bad_dest.name}.part").exists())
+
+                # HTTPS -> HTTP downgrade redirect MUST be refused unless allow_http=True
+                from imaging.downloader import _StrictSchemeRedirectHandler
+                import urllib.request
+
+                strict_handler = _StrictSchemeRedirectHandler(allow_http=False)
+                fake_req = urllib.request.Request("https://example.com/file.iso")
+                with self.assertRaises(ValueError):
+                    strict_handler.redirect_request(fake_req, None, 302, "Found", {}, "http://evil.example/file.iso")
 
                 with self.assertRaises(ValueError):
                     download_image_file("ftp://example.com/bad.iso", dest)
@@ -1812,6 +1846,381 @@ console.log("server_hardening_ok");
             self.assertFalse(ok_fail)
         finally:
             sys.path.pop(0)
+
+    def test_drive_backup_engine_and_cancel(self) -> None:
+        import hashlib
+        from imaging.backup import backup_device_to_image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src = tmp_dir / "source_usb.bin"
+            payload = (b"SMARTBOOT_BACKUP_BLOCK_" * 10000)[: 2 * 1024 * 1024 + 123]
+            src.write_bytes(payload)
+            dev = UsbDevice(str(src), "BackupTestUSB", len(payload))
+
+            # Raw .img backup + SHA-256 sidecar
+            img_out = tmp_dir / "backup.img"
+            res_img = backup_device_to_image(dev, img_out)
+            self.assertEqual(img_out.read_bytes(), payload)
+            self.assertEqual(res_img.sha256, hashlib.sha256(payload).hexdigest())
+            self.assertTrue(res_img.checksum_file and res_img.checksum_file.is_file())
+            self.assertIn(res_img.sha256, res_img.checksum_file.read_text(encoding="utf-8"))
+
+            # Compressed .vhd.gz backup decompresses to padded payload + valid VHD footer
+            vhd_gz_out = tmp_dir / "backup.vhd.gz"
+            res_vhd_gz = backup_device_to_image(dev, vhd_gz_out)
+            self.assertTrue(res_vhd_gz.compressed)
+            self.assertEqual(res_vhd_gz.sha256, hashlib.sha256(vhd_gz_out.read_bytes()).hexdigest())
+            raw_vhd = gzip.decompress(vhd_gz_out.read_bytes())
+            self.assertEqual(raw_vhd[: len(payload)], payload)
+            self.assertEqual(raw_vhd[-512:-504], b"conectix")
+
+            # Cancellation cleans up temporary .part file
+            cancel_dest = tmp_dir / "cancelled.img.gz"
+            cancel_ev = threading.Event()
+            cancel_ev.set()
+            with self.assertRaises(InterruptedError):
+                backup_device_to_image(dev, cancel_dest, cancel_check=cancel_ev.is_set)
+            self.assertFalse(cancel_dest.exists())
+            self.assertFalse(cancel_dest.with_name(f".{cancel_dest.name}.part").exists())
+
+    def test_log_dialog_timestamps_rotation_and_json_export(self) -> None:
+        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        runtime_ctx = None
+        if sys.platform != "win32" and not os.environ.get("XDG_RUNTIME_DIR"):
+            runtime_ctx = tempfile.TemporaryDirectory(prefix="sb_xdg_log_")
+            os.chmod(runtime_ctx.name, 0o700)
+            os.environ["XDG_RUNTIME_DIR"] = runtime_ctx.name
+        try:
+            from PyQt6.QtWidgets import QApplication
+            from gui.dialogs import LogDialog
+
+            app = QApplication.instance() or QApplication([sys.argv[0]])
+            global _TEST_QT_APP
+            _TEST_QT_APP = app
+
+            with tempfile.TemporaryDirectory() as tmp:
+                log_file = Path(tmp) / "session.log"
+                dlg = LogDialog(log_path=log_file, diagnostics_provider=lambda: {"probe": "ok"})
+                dlg.MAX_LOG_BYTES = 40
+                dlg.append_line("First diagnostic message for SmartBoot testing")
+                dlg.append_line("Second diagnostic message triggering log rotation")
+                self.assertTrue(log_file.is_file())
+                self.assertTrue(log_file.with_name("session.log.1").is_file())
+                self.assertEqual(len(dlg.entries()), 2)
+                self.assertRegex(dlg._edit.toPlainText(), r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]")
+
+                export_path = Path(tmp) / "diag.json"
+                dlg.export_json_to(export_path)
+                data = json.loads(export_path.read_text(encoding="utf-8"))
+                self.assertEqual(data["diagnostics"]["probe"], "ok")
+                self.assertEqual(len(data["entries"]), 2)
+                dlg.deleteLater()
+                app.processEvents()
+        finally:
+            if runtime_ctx is not None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+                runtime_ctx.cleanup()
+
+    def test_bootloader_status_dialog(self) -> None:
+        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        runtime_ctx = None
+        if sys.platform != "win32" and not os.environ.get("XDG_RUNTIME_DIR"):
+            runtime_ctx = tempfile.TemporaryDirectory(prefix="sb_xdg_bstat_")
+            os.chmod(runtime_ctx.name, 0o700)
+            os.environ["XDG_RUNTIME_DIR"] = runtime_ctx.name
+        try:
+            from PyQt6.QtWidgets import QApplication
+            from gui.dialogs import BootloaderStatusDialog
+
+            app = QApplication.instance() or QApplication([sys.argv[0]])
+            global _TEST_QT_APP
+            _TEST_QT_APP = app
+
+            dlg = BootloaderStatusDialog(BootloaderInstaller(ROOT))
+            self.assertEqual(dlg.table.rowCount(), 9)
+            labels = [dlg.table.item(i, 0).text() for i in range(dlg.table.rowCount())]
+            self.assertIn("UEFI:NTFS", labels)
+            self.assertIn("FreeDOS", labels)
+            dlg.deleteLater()
+            app.processEvents()
+        finally:
+            if runtime_ctx is not None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+                runtime_ctx.cleanup()
+
+    def test_fetch_upstream_bootloaders_script(self) -> None:
+        import re
+
+        script = ROOT / "scripts" / "fetch_upstream_bootloaders.py"
+        self.assertTrue(script.is_file())
+        proc = subprocess.run(
+            [sys.executable, str(script), "--list"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("bootx64_signed.efi", proc.stdout)
+        self.assertIn("ntfs_x64.efi", proc.stdout)
+
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import fetch_upstream_bootloaders as fub
+
+            self.assertGreaterEqual(len(fub.PINNED_UEFI_NTFS_ASSETS), 6)
+            for asset in fub.PINNED_UEFI_NTFS_ASSETS:
+                self.assertTrue(asset.url.startswith("https://"))
+                self.assertTrue(re.match(r"^[0-9a-f]{64}$", asset.sha256))
+                self.assertTrue(asset.license_spdx)
+        finally:
+            sys.path.pop(0)
+
+    def test_pki_authenticode_dbx_sbat_audit(self) -> None:
+        from security.pki import (
+            EFI_CERT_SHA256_GUID,
+            audit_efi_binary,
+            compute_authenticode_sha256,
+            parse_uefi_signature_list_sha256,
+        )
+
+        # Build a minimal valid PE32+ EFI binary with a .sbat section
+        def _build_efi(sbat_csv: bytes, checksum: int = 0) -> bytes:
+            buf = bytearray(0x600)
+            buf[0:2] = b"MZ"
+            pe_off = 0x80
+            struct.pack_into("<I", buf, 0x3C, pe_off)
+            buf[pe_off : pe_off + 4] = b"PE\x00\x00"
+            struct.pack_into("<HHIIIHH", buf, pe_off + 4, 0x8664, 1, 0, 0, 0, 0xF0, 0x0202)
+            opt_off = pe_off + 24
+            struct.pack_into("<H", buf, opt_off, 0x020B)       # PE32+
+            struct.pack_into("<I", buf, opt_off + 60, 0x200)   # SizeOfHeaders
+            struct.pack_into("<I", buf, opt_off + 64, checksum)
+            struct.pack_into("<H", buf, opt_off + 68, 10)      # EFI Application
+            struct.pack_into("<I", buf, opt_off + 108, 16)     # NumberOfRvaAndSizes
+            # Section table (.sbat at offset 0x400)
+            sec_off = opt_off + 0xF0
+            buf[sec_off : sec_off + 5] = b".sbat"
+            struct.pack_into("<II", buf, sec_off + 8, len(sbat_csv), 0x1000)
+            struct.pack_into("<II", buf, sec_off + 16, 0x200, 0x400)
+            buf[0x400 : 0x400 + len(sbat_csv)] = sbat_csv
+            return bytes(buf)
+
+        clean_efi = _build_efi(b"sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim\ngrub,4,Free Software,grub,2.12\n", checksum=0x1111)
+        same_digest_efi = _build_efi(b"sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim\ngrub,4,Free Software,grub,2.12\n", checksum=0x9999)
+        d1 = compute_authenticode_sha256(clean_efi)[0]
+        d2 = compute_authenticode_sha256(same_digest_efi)[0]
+        self.assertEqual(d1, d2, "Authenticode PE digest must exclude CheckSum")
+
+        # Build EFI_SIGNATURE_LIST revoking d1
+        owner_guid = b"\x01" * 16
+        sig_entry = owner_guid + bytes.fromhex(d1)
+        esl = EFI_CERT_SHA256_GUID + struct.pack("<III", 28 + len(sig_entry), 0, len(sig_entry)) + sig_entry
+        parsed_dbx = parse_uefi_signature_list_sha256(esl)
+        self.assertIn(d1, parsed_dbx)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p_ok = Path(tmp) / "bootx64.efi"
+            p_ok.write_bytes(clean_efi)
+            rep_ok = audit_efi_binary(p_ok, dbx_hashes=set())
+            self.assertTrue(rep_ok.valid_pe)
+            self.assertEqual(rep_ok.architecture, "x64")
+            self.assertEqual(rep_ok.sbat_status, "ok")
+            self.assertFalse(rep_ok.dbx_revoked)
+
+            rep_rev = audit_efi_binary(p_ok, dbx_hashes=parsed_dbx)
+            self.assertTrue(rep_rev.dbx_revoked)
+
+            p_old_sbat = Path(tmp) / "old_grub.efi"
+            p_old_sbat.write_bytes(_build_efi(b"sbat,1\ngrub,2,FSF,grub,2.06\n"))
+            rep_sbat = audit_efi_binary(p_old_sbat, dbx_hashes=set())
+            self.assertEqual(rep_sbat.sbat_status, "revoked")
+
+    def test_containers_wim_vhdx_ffu_and_7z(self) -> None:
+        import uuid as _uuid
+        from imaging.containers import inspect_ffu, inspect_vhdx, inspect_wim, is_7z_archive, pick_primary_7z_member
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # 1. Minimal WIM with UTF-16LE XML manifest
+            xml_bytes = (
+                "<WIM><IMAGE INDEX='1'><NAME>Windows 11 Pro</NAME>"
+                "<TOTALBYTES>4294967296</TOTALBYTES>"
+                "<WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26100</BUILD></VERSION></WINDOWS>"
+                "</IMAGE></WIM>"
+            ).encode("utf-16-le")
+            wim_hdr = bytearray(208)
+            wim_hdr[0:8] = b"MSWIM\x00\x00\x00"
+            struct.pack_into("<III", wim_hdr, 8, 208, 0x00010D00, 0x00040000)  # LZX
+            wim_hdr[24:40] = _uuid.uuid4().bytes_le
+            struct.pack_into("<HHI", wim_hdr, 40, 1, 1, 1)
+            struct.pack_into("<QQQ", wim_hdr, 72, len(xml_bytes), 208, len(xml_bytes))
+            wim_path = tmp_dir / "install.wim"
+            wim_path.write_bytes(bytes(wim_hdr) + xml_bytes)
+            wim_info = inspect_wim(wim_path)
+            self.assertEqual(wim_info.image_count, 1)
+            self.assertEqual(wim_info.compression, "LZX")
+            self.assertEqual(wim_info.images[0].name, "Windows 11 Pro")
+            self.assertEqual(wim_info.images[0].version, "10.0.26100")
+
+            # 2. Minimal VHDX with region & metadata tables
+            vhdx_buf = bytearray(0x120000)
+            vhdx_buf[0:8] = b"vhdxfile"
+            meta_off = 0x100000
+            struct.pack_into("<4sIII", vhdx_buf, 0x30000, b"regi", 0, 1, 0)
+            meta_guid = _uuid.UUID("8B7CA206-4790-4B9A-B8FE-575F050F886E").bytes_le
+            vhdx_buf[0x30010 : 0x30020] = meta_guid
+            struct.pack_into("<QII", vhdx_buf, 0x30020, meta_off, 0x10000, 1)
+            struct.pack_into("<8sHH", vhdx_buf, meta_off, b"metadata", 0, 2)
+            vsize_guid = _uuid.UUID("2FA54224-CD1B-4876-B211-5DBED83BF4B8").bytes_le
+            fparam_guid = _uuid.UUID("CAA16737-FA36-4D43-B3B6-33F0AA44E76B").bytes_le
+            vhdx_buf[meta_off + 32 : meta_off + 48] = vsize_guid
+            struct.pack_into("<III", vhdx_buf, meta_off + 48, 0x1000, 8, 0)
+            struct.pack_into("<Q", vhdx_buf, meta_off + 0x1000, 64 * 1024 * 1024)
+            vhdx_buf[meta_off + 64 : meta_off + 80] = fparam_guid
+            struct.pack_into("<III", vhdx_buf, meta_off + 80, 0x1010, 8, 0)
+            struct.pack_into("<II", vhdx_buf, meta_off + 0x1010, 2 * 1024 * 1024, 1)
+            vhdx_path = tmp_dir / "disk.vhdx"
+            vhdx_path.write_bytes(bytes(vhdx_buf))
+            vinfo = inspect_vhdx(vhdx_path)
+            self.assertEqual(vinfo.virtual_disk_size, 64 * 1024 * 1024)
+            self.assertTrue(vinfo.is_fixed)
+
+            # 3. Minimal FFU security + image header + manifest
+            manifest = b"DevicePlatformId=SmartBoot.Test\nSectorSize=512\n"
+            sec = struct.pack("<I12sIIII", 32, b"SignedImage ", 128, 0x800C, 0, 0)
+            pad = b"\x00" * (128 * 1024 - len(sec))
+            img = struct.pack("<I12sII", 24, b"ImageFlash  ", len(manifest), 128 * 1024) + manifest
+            ffu_path = tmp_dir / "test.ffu"
+            ffu_path.write_bytes(sec + pad + img)
+            finfo = inspect_ffu(ffu_path)
+            self.assertEqual(finfo.chunk_size_kb, 128)
+            self.assertEqual(finfo.platform_id, "SmartBoot.Test")
+            self.assertEqual(finfo.sector_size_bytes, 512)
+
+            # 4. 7z magic detection and member chooser
+            sz_path = tmp_dir / "os.7z"
+            sz_path.write_bytes(b"7z\xbc\xaf\x27\x1c\x00\x04")
+            self.assertTrue(is_7z_archive(sz_path))
+            self.assertEqual(pick_primary_7z_member(["README.txt", "linux.iso"]), "linux.iso")
+
+    def test_native_in_process_fat32_ext2_and_vds(self) -> None:
+        from imaging.native_format import (
+            build_vds_storage_script,
+            format_ext2_in_process,
+            format_fat32_in_process,
+            verify_ext2_superblock,
+            verify_fat32_boot_sector,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fat_img = Path(tmp) / "fat32_test.img"
+            fat_size = 40 * 1024 * 1024  # 40 MiB (> 33 MiB minimum for FAT32)
+            fat_img.write_bytes(b"")
+            with fat_img.open("wb") as fh:
+                fh.truncate(fat_size)
+            fat_sum = format_fat32_in_process(fat_img, size_bytes=fat_size, label="SMBOOT32", cluster_size=512)
+            self.assertEqual(fat_sum.method, "in_process_fat32")
+            self.assertTrue(verify_fat32_boot_sector(fat_img)[0])
+
+            ext_img = Path(tmp) / "ext2_test.img"
+            ext_size = 8 * 1024 * 1024
+            with ext_img.open("wb") as fh:
+                fh.truncate(ext_size)
+            ext_sum = format_ext2_in_process(ext_img, size_bytes=ext_size, label="SMBOOTEXT", block_size=4096)
+            self.assertEqual(ext_sum.method, "in_process_ext2")
+            self.assertTrue(verify_ext2_superblock(ext_img)[0])
+
+        vds_script = build_vds_storage_script(2, "gpt", "NTFS", "WIN11")
+        self.assertIn("IsSystem", vds_script)
+        self.assertIn("ConvertTo-Json", vds_script)
+        self.assertIn("Format-Volume", vds_script)
+
+    def test_windows_iso_fido_resolver(self) -> None:
+        from imaging.windows_iso import (
+            WINDOWS_RELEASE_CATALOG,
+            WindowsIsoError,
+            fetch_windows_skus,
+            parse_download_link_response,
+            resolve_windows_download_link,
+        )
+
+        rel = WINDOWS_RELEASE_CATALOG[0]
+        sku_json = json.dumps({"Skus": [{"Id": "101", "Language": "English", "LocalizedLanguage": "English"}]})
+        link_json = json.dumps(
+            {
+                "ProductDownloadOptions": [
+                    {"DownloadType": "IsoX64", "Uri": "https://software.download.prss.microsoft.com/dbazure/Win11_24H2_x64.iso"},
+                    {"DownloadType": "IsoArm64", "Uri": "https://software.download.prss.microsoft.com/dbazure/Win11_24H2_arm64.iso"},
+                ]
+            }
+        )
+
+        def _mock_get(url: str, **kwargs) -> str:
+            if "getskuinformationbyproductedition" in url:
+                return sku_json
+            if "GetProductDownloadLinksBySku" in url:
+                return link_json
+            return ""
+
+        sid, skus = fetch_windows_skus(rel, http_get=_mock_get)
+        self.assertEqual(len(skus), 1)
+        resolved = resolve_windows_download_link(rel, skus[0], sid, http_get=_mock_get)
+        self.assertTrue(resolved.url.startswith("https://"))
+        self.assertIn("x64.iso", resolved.url)
+
+        # Plain HTTP URLs must be ignored/rejected
+        with self.assertRaises(WindowsIsoError):
+            parse_download_link_response(json.dumps({"ProductDownloadOptions": [{"Uri": "http://bad/win.iso"}]}))
+        # Microsoft error payloads raise WindowsIsoError
+        with self.assertRaises(WindowsIsoError):
+            parse_download_link_response(json.dumps({"Errors": [{"Value": "Sentinel rate limit"}]}))
+
+    def test_offline_bootloader_bundle_export_import_verify(self) -> None:
+        from bootloader.offline_bundle import (
+            export_offline_bundle,
+            import_offline_bundle,
+            verify_offline_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src = tmp_dir / "src_bundle"
+            src.mkdir()
+            (src / "uefi-ntfs.img").write_bytes(b"\x55\xAA" + (b"\x42" * (300 * 1024)))
+            (src / "THIRD_PARTY_NOTICES.md").write_text("# Third Party Notices\nGPL-2.0\n", encoding="utf-8")
+
+            archive = tmp_dir / "smartboot-offline.tar.gz"
+            export_offline_bundle(
+                src,
+                archive,
+                entries={
+                    "uefi-ntfs.img": {
+                        "license": "GPL-2.0",
+                        "component": "pbatard/uefi-ntfs",
+                        "version": "v2.9",
+                        "source_url": "https://github.com/pbatard/uefi-ntfs/releases/tag/v2.9",
+                    }
+                },
+            )
+            self.assertTrue(archive.is_file())
+
+            fake_app = tmp_dir / "app"
+            dest_bundle = fake_app / "res" / "bootloaders" / "offline"
+            res = import_offline_bundle(archive, dest_bundle)
+            self.assertTrue(res.valid)
+            self.assertIn("uefi-ntfs.img", res.verified_files)
+            self.assertTrue(BootloaderInstaller(fake_app).has_verified_uefi_ntfs())
+
+            # Tampered bundle file fails verification
+            (dest_bundle / "uefi-ntfs.img").write_bytes(b"\x99" * (300 * 1024))
+            bad_res = verify_offline_bundle(dest_bundle)
+            self.assertFalse(bad_res.valid)
+            self.assertFalse(BootloaderInstaller(fake_app).has_verified_uefi_ntfs())
 
 
 if __name__ == "__main__":

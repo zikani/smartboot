@@ -1,13 +1,17 @@
-"""Streaming HTTP/HTTPS OS image downloader for SmartBoot."""
+"""Hardened streaming HTTPS/HTTP OS image downloader with SHA-256 verification."""
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 @dataclass(frozen=True)
@@ -19,6 +23,7 @@ class CatalogImage:
     arch: str
     url: str
     filename: str
+    expected_sha256: str = ""
 
     def display_label(self) -> str:
         return f"{self.name} {self.version} ({self.arch})"
@@ -56,29 +61,72 @@ OFFICIAL_ISO_CATALOG: tuple[CatalogImage, ...] = (
 )
 
 
+class _StrictSchemeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject insecure HTTPS -> HTTP downgrade redirects unless allow_http is enabled."""
+
+    def __init__(self, allow_http: bool) -> None:
+        super().__init__()
+        self._allow_http = allow_http
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        scheme = urllib.parse.urlparse(newurl).scheme.lower()
+        if scheme == "https":
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+        if scheme == "http" and self._allow_http:
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+        raise ValueError(f"Refused insecure redirect to non-HTTPS URL: {newurl}")
+
+
+def normalize_sha256(value: str) -> str:
+    """Validate and normalize an optional SHA-256 hex digest string."""
+    cleaned = (value or "").strip().lower()
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[7:].strip()
+    if not cleaned:
+        return ""
+    if not _SHA256_RE.match(cleaned):
+        raise ValueError("Expected SHA-256 must be a 64-character hexadecimal digest.")
+    return cleaned
+
+
 def download_image_file(
     url: str,
     dest_path: Path,
     progress_cb: Optional[Callable[[int, int], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     timeout: int = 30,
+    *,
+    allow_http: bool = False,
+    expected_sha256: str = "",
+    sha256_out: Optional[dict[str, str]] = None,
 ) -> Path:
-    """Download an ISO/disk image via HTTP/HTTPS in 64 KiB chunks cleanly with cancellation."""
-    parsed = urllib.parse.urlparse(url.strip())
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    """Download an ISO/disk image in 64 KiB chunks with HTTPS-by-default and SHA-256 verification."""
+    clean_url = url.strip()
+    parsed = urllib.parse.urlparse(clean_url)
+    scheme = parsed.scheme.lower()
+    if not parsed.netloc or scheme not in ("http", "https"):
         raise ValueError(f"Unsupported or invalid download URL: {url}")
+    if scheme == "http" and not allow_http:
+        raise ValueError(
+            "Plain HTTP downloads are disabled by default for security. "
+            "Use HTTPS or explicitly opt in to allow insecure HTTP."
+        )
+
+    expected = normalize_sha256(expected_sha256)
 
     dest_path = Path(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_name(f".{dest_path.name}.part")
 
+    opener = urllib.request.build_opener(_StrictSchemeRedirectHandler(allow_http=allow_http))
     req = urllib.request.Request(
-        url.strip(),
+        clean_url,
         headers={"User-Agent": "SmartBoot/2.0"},
     )
     downloaded = 0
+    hasher = hashlib.sha256()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             content_len = resp.headers.get("Content-Length")
             total = int(content_len) if (content_len and content_len.isdigit()) else 0
             with tmp_path.open("wb") as out:
@@ -89,9 +137,20 @@ def download_image_file(
                     if not chunk:
                         break
                     out.write(chunk)
+                    hasher.update(chunk)
                     downloaded += len(chunk)
                     if progress_cb:
                         progress_cb(downloaded, total)
+
+        actual = hasher.hexdigest().lower()
+        if expected and actual != expected:
+            raise ValueError(
+                f"Download SHA-256 verification failed: expected {expected}, got {actual}."
+            )
+        if sha256_out is not None:
+            sha256_out["sha256"] = actual
+            sha256_out["verified"] = "true" if expected else "false"
+
         os.replace(tmp_path, dest_path)
         return dest_path
     except Exception:

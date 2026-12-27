@@ -194,19 +194,45 @@ class BootloaderInstaller:
         self.app_root = app_root
         self.res = app_root / "res"
 
-    def has_verified_uefi_ntfs(self) -> bool:
-        """Return True only when a verified upstream UEFI:NTFS image/driver payload is available."""
+    def _resolve_verified_uefi_ntfs_path(self) -> Optional[Path]:
+        """Return verified upstream UEFI:NTFS image path from upstream or offline bundle dir."""
         up_img = self.res / "uefi" / "upstream" / "uefi-ntfs.img"
         prov = self.res / "uefi" / "upstream" / "provenance.json"
-        if not up_img.is_file() or not prov.is_file():
-            return False
-        try:
-            raw = up_img.read_bytes()
-        except OSError:
-            return False
-        if _is_stub_payload(raw, min_size=_MIN_REAL_UEFI_NTFS_IMG_BYTES):
-            return False
-        return _verify_provenance_digest(up_img, prov, require_metadata=True)
+        if up_img.is_file() and prov.is_file():
+            try:
+                raw = up_img.read_bytes()
+            except OSError:
+                raw = b""
+            if raw and not _is_stub_payload(raw, min_size=_MIN_REAL_UEFI_NTFS_IMG_BYTES):
+                if _verify_provenance_digest(up_img, prov, require_metadata=True):
+                    return up_img
+
+        from bootloader.offline_bundle import find_bundle_file
+
+        bundled = find_bundle_file(self.app_root, "uefi-ntfs.img")
+        if bundled is not None:
+            return bundled
+        return None
+
+    def has_verified_uefi_ntfs(self) -> bool:
+        """Return True only when a verified upstream UEFI:NTFS image/driver payload is available."""
+        return self._resolve_verified_uefi_ntfs_path() is not None
+
+    def offline_bundle_status(self) -> dict[str, object]:
+        """Return verification status of the local offline bootloader bundle."""
+        from bootloader.offline_bundle import offline_bundle_dir, verify_offline_bundle
+
+        bdir = offline_bundle_dir(self.app_root)
+        if not bdir.is_dir():
+            return {"present": False, "valid": False, "bundle_dir": str(bdir), "verified_files": []}
+        res = verify_offline_bundle(bdir)
+        return {
+            "present": True,
+            "valid": res.valid,
+            "bundle_dir": str(res.bundle_dir),
+            "verified_files": list(res.verified_files),
+            "errors": list(res.errors),
+        }
 
     def verify_provenance_report(self) -> dict[str, dict[str, object]]:
         """Return structured support & provenance report across all bootloader modes and UEFI:NTFS."""

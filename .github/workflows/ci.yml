@@ -158,3 +158,41 @@ jobs:
           name: ${{ matrix.artifact }}
           path: upload/*
           if-no-files-found: error
+
+  qemu_boot_check:
+    name: QEMU Boot Check (UEFI:NTFS · ubuntu-latest)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install QEMU, OVMF, and FAT image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools mtools
+
+      - name: Fetch and verify pinned upstream UEFI:NTFS binaries
+        run: |
+          python3 scripts/fetch_upstream_bootloaders.py --out-dir /tmp/sb_upstream
+          python3 res/uefi/build_uefi_ntfs.py --verify --upstream-dir /tmp/sb_upstream
+
+      - name: Run read-only QEMU UEFI boot check
+        run: |
+          python3 scripts/qemu_boot_check.py \
+            --image /tmp/sb_upstream/uefi-ntfs.img \
+            --mode uefi \
+            --timeout 20 \
+            --serial-log /tmp/qemu-uefi-serial.log
+
+      - name: Upload QEMU serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-uefi-serial-log
+          path: /tmp/qemu-uefi-serial.log
+          if-no-files-found: ignore

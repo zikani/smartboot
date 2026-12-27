@@ -7,10 +7,11 @@ from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from imaging.backup import backup_device_to_image
 from imaging.downloader import download_image_file
 from imaging.iso import compute_checksums, probe_image
 from imaging.writer import ImageWriter, WriteCancelled, WriteRequest
-from usb.devices import UsbQueryError, list_usb_devices
+from usb.devices import UsbDevice, UsbQueryError, list_usb_devices
 
 
 class DeviceScanThread(QThread):
@@ -105,31 +106,94 @@ class WriteThread(QThread):
             self.finished_with.emit(True, "Finished.")
 
 
-class DownloadThread(QThread):
-    progress = pyqtSignal(object, object)
+class DriveBackupThread(QThread):
+    """Background worker for cancellable USB drive backups (.img, .vhd, .img.gz, .vhd.gz)."""
+
+    progress = pyqtSignal(int, str)
+    message = pyqtSignal(str)
     completed = pyqtSignal(object)
     failed = pyqtSignal(str)
 
-    def __init__(self, url: str, dest_path: Path, parent=None) -> None:
+    def __init__(
+        self,
+        device: UsbDevice,
+        dest_path: Path,
+        cancel: threading.Event | None = None,
+        *,
+        compress_gz: bool | None = None,
+        write_sha256_sidecar: bool = True,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
-        self._url = url
+        self._device = device
         self._dest_path = dest_path
-        self._cancel = threading.Event()
+        self._cancel = cancel or threading.Event()
+        self._compress_gz = compress_gz
+        self._write_sha256_sidecar = write_sha256_sidecar
 
     def cancel(self) -> None:
         self._cancel.set()
 
     def run(self) -> None:
         try:
+            result = backup_device_to_image(
+                self._device,
+                self._dest_path,
+                compress_gz=self._compress_gz,
+                write_sha256_sidecar=self._write_sha256_sidecar,
+                progress_cb=self.progress.emit,
+                cancel_check=self._cancel.is_set,
+                log_cb=self.message.emit,
+            )
+            self.completed.emit(result)
+        except InterruptedError:
+            self.failed.emit("Backup cancelled.")
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class DownloadThread(QThread):
+    progress = pyqtSignal(object, object)
+    completed = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        url: str,
+        dest_path: Path,
+        parent=None,
+        *,
+        allow_http: bool = False,
+        expected_sha256: str = "",
+    ) -> None:
+        super().__init__(parent)
+        self._url = url
+        self._dest_path = dest_path
+        self._allow_http = allow_http
+        self._expected_sha256 = expected_sha256
+        self._cancel = threading.Event()
+        self.sha256 = ""
+        self.verified = False
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        sha_info: dict[str, str] = {}
+        try:
             saved = download_image_file(
                 self._url,
                 self._dest_path,
                 progress_cb=self.progress.emit,
                 cancel_check=self._cancel.is_set,
+                allow_http=self._allow_http,
+                expected_sha256=self._expected_sha256,
+                sha256_out=sha_info,
             )
+            self.sha256 = sha_info.get("sha256", "")
+            self.verified = sha_info.get("verified") == "true"
             self.completed.emit(saved)
         except InterruptedError:
             self.failed.emit("Download cancelled.")
         except Exception as exc:
             self.failed.emit(str(exc))
-

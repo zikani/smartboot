@@ -710,6 +710,30 @@ class DiskFormatter:
         disk_num = canonical.disk_number
         if disk_num is None:
             raise ValueError(f"Cannot extract disk number from {device.device_id}")
+        if (
+            persistent_size_mb == 0
+            and not fix_old_bios
+            and not uefi_ntfs_helper
+            and filesystem.upper() in ("FAT", "FAT32", "NTFS", "EXFAT", "REFS")
+            and (filesystem.upper() != "FAT32" or device.size <= 32 * 1024**3)
+        ):
+            try:
+                from imaging.native_format import format_windows_native_vds
+
+                if log:
+                    log(f"Formatting Disk {disk_num} ({filesystem}) via native Windows Storage/VDS API…")
+                return format_windows_native_vds(
+                    disk_num=disk_num,
+                    scheme=scheme,
+                    filesystem=filesystem,
+                    label=label,
+                    cluster_size=cluster_size,
+                    quick_format=quick_format,
+                )
+            except Exception as exc:
+                if log:
+                    log(f"Native Storage/VDS format unavailable ({exc}); falling back to diskpart…")
+
         script, need_helper = windows_diskpart_script(
             disk_num=disk_num,
             device_size=device.size,

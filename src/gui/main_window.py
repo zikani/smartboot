@@ -38,10 +38,12 @@ from PyQt6.QtWidgets import (
 from bootloader.installer import BootloaderInstaller
 from gui.dialogs import (
     AboutDialog,
+    BootloaderStatusDialog,
     ChecksumDialog,
     DestructiveWriteConfirmDialog,
     DownloadIsoDialog,
     LogDialog,
+    SecureBootAuditDialog,
     SettingsDialog,
     WindowsExperienceDialog,
     WriteModeDialog,
@@ -49,8 +51,8 @@ from gui.dialogs import (
 from gui.elevation import is_elevated, relaunch_elevated
 from gui.icons import get_icon
 from gui.settings import AppSettings, SettingsStore
-from gui.worker import DeviceScanThread, IsoProbeThread, WriteThread
-from imaging.compressed import build_vhd_footer
+from gui.worker import DeviceScanThread, DriveBackupThread, IsoProbeThread, WriteThread
+from imaging.backup import BackupResult
 from imaging.formatter import check_filesystem_support
 from imaging.iso import ImageInfo
 from imaging.writer import (
@@ -306,7 +308,7 @@ QFrame#hLine {
 }
 """
 
-_SUPPORTED_EXTS = (".iso", ".img", ".dd", ".bin", ".gz", ".xz", ".bz2", ".zst", ".zip", ".vhd")
+_SUPPORTED_EXTS = (".iso", ".img", ".dd", ".bin", ".gz", ".xz", ".bz2", ".zst", ".zip", ".vhd", ".vhdx", ".ffu", ".7z")
 
 _CLUSTER_SIZES = [
     ("4096 bytes (Default)", 4096),
@@ -346,6 +348,7 @@ class MainWindow(QMainWindow):
         self._scan_thread: DeviceScanThread | None = None
         self._probe_thread: IsoProbeThread | None = None
         self._write_thread: WriteThread | None = None
+        self._backup_thread: DriveBackupThread | None = None
 
         self._settings_store = SettingsStore()
         self._settings: AppSettings = self._settings_store.load()
@@ -353,6 +356,7 @@ class MainWindow(QMainWindow):
         self._recent_images: list[Path] = [Path(p) for p in self._settings.recent_images if p]
         self._selected_image: Path | None = None
         self._image_info: ImageInfo | None = None
+        self._last_image_sha256: str = ""
         self._dark_mode = self._settings.dark_mode
         self._expand_advanced_default = self._settings.expand_advanced
         self._op_start_ts: float | None = None
@@ -363,7 +367,7 @@ class MainWindow(QMainWindow):
         self._preset_device_id = preset.get("device")
         self._autostart = bool(preset.get("autostart"))
 
-        self._log_dialog = LogDialog(self)
+        self._log_dialog = LogDialog(self, diagnostics_provider=self._build_diagnostics)
 
         self.setAcceptDrops(True)
         self.setWindowTitle("SmartBoot 2.0")
@@ -442,7 +446,7 @@ class MainWindow(QMainWindow):
 
         self.save_vhd_button = QToolButton()
         self.save_vhd_button.setFixedSize(26, 26)
-        self.save_vhd_button.setToolTip("Save drive to an image file (.vhd / .img)")
+        self.save_vhd_button.setToolTip("Save drive to an image file (.vhd / .vhd.gz / .img / .img.gz)")
         self.save_vhd_button.clicked.connect(self._save_device_image)
 
         dev_row.addWidget(self.device_combo, 1)
@@ -718,13 +722,19 @@ class MainWindow(QMainWindow):
         self.settings_btn.clicked.connect(self._open_settings)
 
         self.about_btn = self._toolbar_btn("About SmartBoot")
-        self.about_btn.clicked.connect(lambda: AboutDialog(self).exec())
+        self.about_btn.clicked.connect(
+            lambda: AboutDialog(self, on_open_bootloader_status=self._open_bootloader_status).exec()
+        )
+
+        self.boot_status_btn = self._toolbar_btn("Bootloader & UEFI:NTFS status")
+        self.boot_status_btn.clicked.connect(self._open_bootloader_status)
 
         self.log_btn = self._toolbar_btn("Show log")
         self.log_btn.clicked.connect(self._toggle_log)
 
         bottom.addWidget(self.settings_btn)
         bottom.addWidget(self.about_btn)
+        bottom.addWidget(self.boot_status_btn)
         bottom.addWidget(self.log_btn)
         bottom.addStretch(1)
 
@@ -772,6 +782,7 @@ class MainWindow(QMainWindow):
         self.checksum_button.setIcon(get_icon("hash", 16, icon_color))
         self.settings_btn.setIcon(get_icon("settings", 17, icon_color))
         self.about_btn.setIcon(get_icon("info", 17, icon_color))
+        self.boot_status_btn.setIcon(get_icon("shield", 17, icon_color))
         self.log_btn.setIcon(get_icon("log", 17, icon_color))
 
     # ------------------------------------------------------------------
@@ -973,38 +984,76 @@ class MainWindow(QMainWindow):
         self._set_status("USB scan failed")
 
     def _save_device_image(self) -> None:
+        if self._write_running():
+            return
         dev = self._selected_device()
         if dev is None:
             return
-        default_name = f"{dev.description.replace(' ', '_') or 'usb_backup'}.vhd"
-        dest, _ = QFileDialog.getSaveFileName(
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", dev.description or "usb_backup").strip("_") or "usb_backup"
+        dest, selected_filter = QFileDialog.getSaveFileName(
             self,
             "Save USB drive to image",
-            default_name,
-            "Virtual Hard Disk (*.vhd);;Disk image (*.img);;All files (*.*)",
+            f"{safe_name}.vhd.gz",
+            "Compressed Virtual Hard Disk (*.vhd.gz);;Virtual Hard Disk (*.vhd);;Compressed Disk Image (*.img.gz);;Disk image (*.img);;All files (*.*)",
         )
         if not dest:
             return
-        try:
-            total_written = 0
-            with open(dev.device_id, "rb") as src, open(dest, "wb") as out:
-                while True:
-                    buf = src.read(1024 * 1024)
-                    if not buf:
-                        break
-                    out.write(buf)
-                    total_written += len(buf)
-                if dest.lower().endswith(".vhd") and total_written > 0:
-                    rem = total_written % 512
-                    if rem:
-                        pad = 512 - rem
-                        out.write(b"\x00" * pad)
-                        total_written += pad
-                    out.write(build_vhd_footer(total_written))
-            self._append_log(f"Saved drive backup to {dest}")
-            QMessageBox.information(self, "SmartBoot", f"Image saved to:\n{dest}")
-        except OSError as exc:
-            QMessageBox.warning(self, "Save Error", f"Could not read {dev.device_id}:\n{exc}")
+        dest_path = Path(dest)
+        compress_gz: bool | None = None
+        if selected_filter.startswith("Compressed ") and not dest_path.name.lower().endswith(".gz"):
+            dest_path = dest_path.with_name(f"{dest_path.name}.gz")
+            compress_gz = True
+
+        self._cancel.clear()
+        self.progress.setValue(0)
+        self._set_busy(True)
+        self._op_start_ts = time.monotonic()
+        self._elapsed_timer.start(1000)
+        self._set_status("Backing up drive…")
+        self._append_log(f"Starting drive backup: {dev.device_id} -> {dest_path}")
+
+        thread = DriveBackupThread(
+            dev,
+            dest_path,
+            cancel=self._cancel,
+            compress_gz=compress_gz,
+            write_sha256_sidecar=True,
+            parent=self,
+        )
+        thread.progress.connect(self._on_backup_progress)
+        thread.message.connect(self._append_log)
+        thread.completed.connect(self._on_backup_completed)
+        thread.failed.connect(self._on_backup_failed)
+        thread.finished.connect(self._on_worker_finished)
+        self._backup_thread = thread
+        thread.start()
+
+    def _on_backup_progress(self, pct: int, status: str) -> None:
+        self.progress.setValue(pct)
+        self._set_status(status)
+
+    def _on_backup_completed(self, result: BackupResult) -> None:
+        self._elapsed_timer.stop()
+        self._set_busy(False)
+        self.progress.setValue(100)
+        self._set_status("READY")
+        self._last_image_sha256 = result.sha256
+        if not self._pending_close and not self._closing:
+            sidecar_note = f"\nSHA-256 sidecar: {result.checksum_file.name}" if result.checksum_file else ""
+            QMessageBox.information(
+                self,
+                "SmartBoot",
+                f"Backup saved to:\n{result.dest_path}\n\n"
+                f"SHA-256: {result.sha256}{sidecar_note}",
+            )
+
+    def _on_backup_failed(self, message: str) -> None:
+        self._elapsed_timer.stop()
+        self._set_busy(False)
+        self._append_log(f"Drive backup stopped: {message}")
+        self._set_status(message)
+        if not self._pending_close and not self._closing:
+            QMessageBox.warning(self, "Backup", message)
 
     # ------------------------------------------------------------------
     # Image selection & probing
@@ -1016,7 +1065,7 @@ class MainWindow(QMainWindow):
             self,
             "Select disk or ISO image",
             start_dir,
-            "Disk images (*.iso *.img *.dd *.bin *.gz *.xz *.bz2 *.zst *.zip *.vhd);;All files (*.*)",
+            "Disk images (*.iso *.img *.dd *.bin *.gz *.xz *.bz2 *.zst *.zip *.vhd *.vhdx *.ffu *.7z);;All files (*.*)",
         )
         if path:
             p = Path(path)
@@ -1029,9 +1078,15 @@ class MainWindow(QMainWindow):
         sel_act.triggered.connect(self.browse_image)
         menu.addAction(sel_act)
 
-        dl_act = QAction("Download image online…", self)
+        dl_act = QAction("Download image online (incl. Windows Fido)…", self)
         dl_act.triggered.connect(self._open_download_dialog)
         menu.addAction(dl_act)
+
+        audit_act = QAction("Secure Boot / DBX / SBAT audit…", self)
+        audit_act.triggered.connect(
+            lambda: SecureBootAuditDialog(self, initial_target=self._selected_image).exec()
+        )
+        menu.addAction(audit_act)
 
         if self._recent_images:
             menu.addSeparator()
@@ -1055,6 +1110,12 @@ class MainWindow(QMainWindow):
         dlg = DownloadIsoDialog(download_dir=start_dir, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.downloaded_path is not None:
             self._settings.last_iso_dir = str(dlg.downloaded_path.parent)
+            if dlg.downloaded_sha256:
+                self._last_image_sha256 = dlg.downloaded_sha256
+                state = "verified" if dlg.downloaded_verified else "computed"
+                self._append_log(
+                    f"Downloaded {dlg.downloaded_path.name} (SHA-256 {state}: {dlg.downloaded_sha256})"
+                )
             self._load_image(dlg.downloaded_path)
 
     def _load_image(self, path: Path) -> None:
@@ -1320,6 +1381,26 @@ class MainWindow(QMainWindow):
                 self.adv_drive_toggle.setChecked(True)
                 self.adv_format_toggle.setChecked(True)
 
+    def _open_bootloader_status(self) -> None:
+        BootloaderStatusDialog(self._writer.installer, self).exec()
+
+    def _build_diagnostics(self) -> dict:
+        dev = self._selected_device()
+        return {
+            "selected_device": dev.detail_summary() if dev is not None else None,
+            "selected_image": str(self._selected_image) if self._selected_image is not None else None,
+            "last_image_sha256": self._last_image_sha256 or None,
+            "scheme": str(self.scheme_combo.currentData()),
+            "target_system": str(self.target_combo.currentData()),
+            "filesystem": str(self.fs_combo.currentData()),
+            "boot_selection": str(self.boot_combo.currentData()),
+            "in_process_formatters": ["FAT32", "ext2"],
+            "container_support": ["ISO9660", "VHD", "VHDX", "WIM/ESD", "FFU", "7z", "gz/bz2/xz/zst/zip"],
+            "pki_audit_available": True,
+            "offline_bundle": self._writer.installer.offline_bundle_status(),
+            "bootloader_report": self._writer.installer.verify_provenance_report(),
+        }
+
     def _toggle_log(self) -> None:
         if self._log_dialog.isVisible():
             self._log_dialog.hide()
@@ -1446,14 +1527,16 @@ class MainWindow(QMainWindow):
         self._settings_store.save(self._settings)
 
     def _write_running(self) -> bool:
-        return self._write_thread is not None and self._write_thread.isRunning()
+        write_busy = self._write_thread is not None and self._write_thread.isRunning()
+        backup_busy = self._backup_thread is not None and self._backup_thread.isRunning()
+        return write_busy or backup_busy
 
     def _warn(self, message: str) -> None:
         QMessageBox.warning(self, "SmartBoot", message)
 
     def _active_threads(self) -> list:
         active = []
-        for attr in ("_scan_thread", "_probe_thread", "_write_thread"):
+        for attr in ("_scan_thread", "_probe_thread", "_write_thread", "_backup_thread"):
             thread = getattr(self, attr, None)
             if thread is not None and thread.isRunning():
                 active.append(thread)
@@ -1484,7 +1567,7 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.stop()
         self._log_dialog.close()
         self._save_settings()
-        for attr in ("_scan_thread", "_probe_thread", "_write_thread"):
+        for attr in ("_scan_thread", "_probe_thread", "_write_thread", "_backup_thread"):
             setattr(self, attr, None)
         super().closeEvent(event)
 
