@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from bootloader.installer import BootloaderInstaller
-from imaging.compressed import is_compressed_image, open_image_stream
+from imaging.compressed import is_compressed_image, open_image_stream, preflight_stream_size
 from imaging.device import CHUNK_SIZE, detect_device_locks, open_device
 from imaging.formatter import DiskFormatter
 from imaging.iso import ImageKind, build_iso_file_manifest, extract_iso_python, probe_image
@@ -194,17 +194,45 @@ class ImageWriter:
         _check_cancel(cancel)
         # SB-01: Canonical OS/boot/EFI system-disk identity check BEFORE any operation
         initial_identity = assert_safe_target_device(request.device)
+        target_capacity = initial_identity.disk_size or request.device.size or 0
 
         info = None
+        expected_dd_size = 0
         if request.boot_selection == "iso":
             info = probe_image(request.image)
-            log(f"Opened {info.path.name} ({format_size(info.size)}).")
+            if info.size_known:
+                log(f"Opened {info.path.name} ({format_size(info.size)}).")
+                expected_dd_size = info.size
+            else:
+                log(
+                    f"Opened {info.path.name} (compressed container {format_size(info.container_size)}; "
+                    "expanded size unknown until preflight scan)."
+                )
             log(f"Detected {info.describe()}.")
-            if request.device.size and info.size > request.device.size:
+
+            if info.size_known and target_capacity > 0 and info.size > target_capacity:
                 raise ValueError(
                     f"Image ({format_size(info.size)}) is larger than the "
-                    f"USB drive ({format_size(request.device.size)})."
+                    f"USB drive ({format_size(target_capacity)})."
                 )
+
+            # SB-09: Preflight expanded compressed stream size BEFORE opening the target destructively
+            if is_compressed_image(request.image) or not info.size_known:
+                try:
+                    expanded_size = preflight_stream_size(
+                        request.image,
+                        max_bytes=target_capacity if target_capacity > 0 else None,
+                        cancel_check=cancel.is_set,
+                    )
+                except InterruptedError as exc:
+                    raise WriteCancelled("Preflight expanded-size scan cancelled.") from exc
+                expected_dd_size = expanded_size
+                log(f"Preflight verified expanded stream size: {format_size(expanded_size)} ({expanded_size} bytes).")
+                if target_capacity > 0 and expanded_size > target_capacity:
+                    raise ValueError(
+                        f"Expanded image ({format_size(expanded_size)}) exceeds target capacity "
+                        f"({format_size(target_capacity)})."
+                    )
         else:
             log(f"Boot selection: {request.boot_selection}")
 
@@ -248,7 +276,14 @@ class ImageWriter:
         assert_safe_target_device(request.device, expected_identity=initial_identity)
 
         if use_raw_dd and info is not None:
-            self._write_raw_dd(request, info.size, progress, log, cancel, expected_identity=initial_identity)
+            self._write_raw_dd(
+                request,
+                expected_dd_size,
+                progress,
+                log,
+                cancel,
+                expected_identity=initial_identity,
+            )
             if info is not None:
                 plan = self.installer.plan(info, request.scheme)
                 self.installer.apply(plan, request.device, log)
@@ -267,9 +302,17 @@ class ImageWriter:
         *,
         expected_identity: CanonicalDiskIdentity | None = None,
     ) -> None:
-        assert_safe_target_device(request.device, expected_identity=expected_identity)
+        canonical = assert_safe_target_device(request.device, expected_identity=expected_identity)
         backend = open_device(request.device, expected_identity=expected_identity)
+        target_capacity = (
+            getattr(backend, "capacity_bytes", None)
+            or canonical.disk_size
+            or request.device.size
+            or 0
+        )
         written = 0
+        is_compressed = is_compressed_image(request.image)
+        write_hasher = hashlib.sha256() if request.verify_after_write else None
         try:
             backend.seek(0)
             log(f"Writing raw DD image ({request.image.name}) to USB drive…")
@@ -282,7 +325,16 @@ class ImageWriter:
                     chunk = source.read(CHUNK_SIZE)
                     if not chunk:
                         break
+                    # SB-09: Independent per-chunk capacity guard before every destructive write
+                    if target_capacity > 0 and written + len(chunk) > target_capacity:
+                        raise ValueError(
+                            f"Raw image stream exceeded target device capacity ({target_capacity} bytes) "
+                            f"at offset {written} bytes (next chunk {len(chunk)} bytes); "
+                            f"stopped before out-of-range write (partial_written={written} bytes)."
+                        )
                     backend.write(chunk)
+                    if write_hasher is not None:
+                        write_hasher.update(chunk)
                     written += len(chunk)
                     if total > 0:
                         percent = min(98, int(written * 100 / total))
@@ -295,21 +347,50 @@ class ImageWriter:
                             last_percent = percent
             backend.flush()
 
-            if request.verify_after_write and not is_compressed_image(request.image):
+            if request.verify_after_write and write_hasher is not None:
                 _check_cancel(cancel)
-                log("Verifying raw DD sectors byte-for-byte against source image…")
+                expected_sha = write_hasher.hexdigest()
+                readback_hasher = hashlib.sha256()
                 backend.seek(0)
                 verified = 0
-                with request.image.open("rb") as orig:
-                    while verified < written:
-                        _check_cancel(cancel)
-                        to_read = min(CHUNK_SIZE, written - verified)
-                        src_b = orig.read(to_read)
-                        dst_b = backend.read(len(src_b))
-                        if src_b != dst_b:
-                            raise ValueError(f"DD verification mismatch near offset {verified}")
-                        verified += len(src_b)
-                log("DD byte-for-byte sector verification passed.")
+                if not is_compressed:
+                    log("Verifying raw DD sectors byte-for-byte + SHA-256 against source image…")
+                    with request.image.open("rb") as orig:
+                        while verified < written:
+                            _check_cancel(cancel)
+                            to_read = min(CHUNK_SIZE, written - verified)
+                            src_b = orig.read(to_read)
+                            dst_b = backend.read(len(src_b))
+                            if src_b != dst_b:
+                                raise ValueError(f"DD verification mismatch near offset {verified}")
+                            readback_hasher.update(dst_b)
+                            verified += len(src_b)
+                else:
+                    log("Verifying compressed raw DD write via re-streamed bytes + SHA-256 read-back…")
+                    with open_image_stream(request.image) as (re_source, _):
+                        while verified < written:
+                            _check_cancel(cancel)
+                            to_read = min(CHUNK_SIZE, written - verified)
+                            src_b = re_source.read(to_read)
+                            if not src_b:
+                                raise ValueError(
+                                    f"Compressed DD verification stream ended early at offset {verified} "
+                                    f"(expected {written} bytes)."
+                                )
+                            dst_b = backend.read(len(src_b))
+                            if src_b != dst_b:
+                                raise ValueError(
+                                    f"Compressed DD verification mismatch near offset {verified}"
+                                )
+                            readback_hasher.update(dst_b)
+                            verified += len(src_b)
+                actual_sha = readback_hasher.hexdigest()
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"DD SHA-256 read-back mismatch: expected {expected_sha}, got {actual_sha}."
+                    )
+                label = "Compressed DD" if is_compressed else "DD"
+                log(f"{label} read-back verification passed ({verified} bytes, SHA-256 {actual_sha[:16]}…).")
         finally:
             backend.close()
 
@@ -387,6 +468,7 @@ class ImageWriter:
                 use_smartboot_mbr=request.use_smartboot_mbr,
                 smartboot_mbr_bios_id=request.smartboot_mbr_bios_id,
                 log=log,
+                cancel=cancel,
             )
 
             if request.verify_after_write:

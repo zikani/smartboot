@@ -3,12 +3,12 @@
 ## 1. Creating a Bootable USB Drive
 
 1. **Device**: Connect your USB flash drive (or check *List USB Hard Drives* under *Show advanced drive properties* for USB HDDs/SSDs). Click the refresh button if needed.
-2. **Boot selection**: Choose **Disk or ISO image (Please select)** and click **SELECT** (or drag and drop an `.iso`, `.img`, `.dd`, `.bin`, `.gz`, `.xz`, `.bz2`, or `.zip` file onto the window). You can also pick **FreeDOS**, **MS-DOS**, **Syslinux 6.04**, **GRUB 2.06**, or **Non bootable**.
+2. **Boot selection**: Choose **Disk or ISO image (Please select)** and click **SELECT** (or drag and drop an `.iso`, `.img`, `.dd`, `.bin`, `.gz`, `.xz`, `.bz2`, `.zst`, `.zip`, or `.vhd` file onto the window). You can also pick **Non bootable** or external/host-supplied **FreeDOS**, **MS-DOS**, **Syslinux 4.07/6.04**, **GRUB 2.06**, **GRUB4DOS**, **ReactOS**, or **UEFI Shell** (when genuine upstream binaries/tools are present).
 3. **Contextual Options**:
    - **Windows ISOs**: Choose between *Standard Windows installation* and *Windows To Go* in the **Image option** dropdown.
    - **Linux Live ISOs**: Drag the **Persistent partition size** slider to reserve ext4 persistent storage alongside the live system.
 4. **Partition scheme & Target system**: Leave on SmartBoot's auto-detected values (`MBR` + `BIOS (or UEFI-CSM)` or `GPT` + `UEFI (non CSM)`), or adjust manually.
-5. **Format Options**: Verify or edit the **Volume label**, **File system** (`FAT32`, `Large FAT32`, `NTFS`, `exFAT`, `UDF`, `ext4`, `ext3`, `ext2`), and **Cluster size**.
+5. **Format Options**: Verify or edit the **Volume label**, **File system**, and **Cluster size**. Note: Bad-block scanning defaults to **Read-only scan (Safe)**; choosing **Destructive write test** permanently overwrites the entire drive.
 6. **Start**: Click **START**. Confirm any ISOHybrid mode prompt or Windows User Experience customization options, verify the target device in the warning prompt, and monitor progress in **Status** or the **Log** window.
 
 ---

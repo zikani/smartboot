@@ -167,6 +167,55 @@ def sanitize_volume_label(label: str, filesystem: str) -> str:
     return cleaned[:32]
 
 
+def check_filesystem_support(
+    filesystem: str,
+    platform_override: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Return (supported, reason) for formatting `filesystem` on the target host OS."""
+    plat = platform_override or sys.platform
+    fs = (filesystem or "").strip().upper()
+
+    if plat == "win32":
+        if fs in ("FAT", "FAT32", "LARGE FAT32", "NTFS", "EXFAT", "UDF", "REFS"):
+            return True, ""
+        if fs in ("EXT2", "EXT3", "EXT4"):
+            return False, f"Unavailable on Windows: native {filesystem} formatting is not supported."
+        return False, f"Unsupported filesystem on Windows: {filesystem}"
+
+    if plat.startswith("linux"):
+        if fs in ("FAT", "FAT32", "LARGE FAT32"):
+            if shutil.which("mkfs.vfat") or shutil.which("mkfs.fat"):
+                return True, ""
+            return False, "Unavailable on Linux: install 'dosfstools' (mkfs.vfat) to format FAT/FAT32."
+        if fs == "NTFS":
+            if shutil.which("mkfs.ntfs"):
+                return True, ""
+            return False, "Unavailable on Linux: install 'ntfs-3g' (mkfs.ntfs) to format NTFS."
+        if fs == "EXFAT":
+            if shutil.which("mkfs.exfat"):
+                return True, ""
+            return False, "Unavailable on Linux: install 'exfatprogs' (mkfs.exfat) to format exFAT."
+        if fs == "UDF":
+            if shutil.which("mkudffs"):
+                return True, ""
+            return False, "Unavailable on Linux: install 'udftools' (mkudffs) to format UDF."
+        if fs in ("EXT2", "EXT3", "EXT4"):
+            tool = f"mkfs.{fs.lower()}"
+            if shutil.which(tool):
+                return True, ""
+            return False, f"Unavailable on Linux: install 'e2fsprogs' ({tool}) to format {filesystem}."
+        if fs == "REFS":
+            return False, "Unavailable on Linux: ReFS formatting is only supported on Windows."
+        return False, f"Unsupported filesystem on Linux: {filesystem}"
+
+    if plat == "darwin":
+        if fs in ("FAT", "FAT32", "LARGE FAT32", "EXFAT"):
+            return True, ""
+        return False, f"Unavailable on macOS: native {filesystem} formatting is not supported."
+
+    return False, f"Unsupported platform '{plat}' for filesystem {filesystem}."
+
+
 def linux_mkfs_command(
     part: str,
     filesystem: str,
@@ -274,6 +323,12 @@ class DiskFormatter:
         expected_identity: CanonicalDiskIdentity | None = None,
     ) -> Path:
         """Partition and format target USB device, returning mounted volume path."""
+        if uefi_ntfs_helper and not has_verified_uefi_ntfs_payload():
+            raise RuntimeError(
+                "UEFI:NTFS helper is incomplete/unsupported: no verified upstream NTFS EFI driver "
+                "and chainloader image is bundled. Use FAT32 (large install.wim files are split automatically) "
+                "or provide a verified res/uefi/upstream/uefi-ntfs.img with provenance.json."
+            )
         label = sanitize_volume_label(volume_label, filesystem)
         if self.platform.startswith("linux"):
             mnt = self._format_linux(
@@ -521,8 +576,16 @@ class DiskFormatter:
                     shutil.rmtree(tmp_p, ignore_errors=True)
         elif tail_mb > 0 and not has_persistence:
             tail_part = f"{dev}{sep}{expected_part_nums[-1]}"
-            uefi_img = load_bytes_resource("uefi", "uefi-ntfs.img")
-            if uefi_ntfs_helper and uefi_img and len(uefi_img) >= 512:
+            uefi_img = _load_verified_uefi_ntfs_image()
+            if uefi_ntfs_helper:
+                if not uefi_img:
+                    raise FormatCommandError(
+                        "write_uefi_ntfs",
+                        [tail_part],
+                        None,
+                        "Verified upstream UEFI:NTFS driver/chainloader image is not available.",
+                        partial_destructive=True,
+                    )
                 try:
                     with open(tail_part, "wb") as p2_out:
                         view = memoryview(uefi_img)
@@ -535,7 +598,7 @@ class DiskFormatter:
                         p2_out.flush()
                         os.fsync(p2_out.fileno())
                     if log:
-                        log(f"Wrote UEFI:NTFS helper image ({len(uefi_img)} bytes) to {tail_part}.")
+                        log(f"Wrote verified UEFI:NTFS helper image ({len(uefi_img)} bytes) to {tail_part}.")
                 except OSError as exc:
                     raise FormatCommandError(
                         "write_uefi_ntfs",
@@ -747,21 +810,43 @@ class DiskFormatter:
         return Path(f"/Volumes/{label}")
 
 
-def _populate_uefi_helper_dir(helper_root: Path, log: Optional[Callable[[str], None]] = None) -> None:
-    """Populate a mounted FAT16/FAT12 UEFI:NTFS helper volume from SmartBoot resources."""
-    efi_boot = helper_root / "EFI" / "BOOT"
-    efi_boot.mkdir(parents=True, exist_ok=True)
-    try:
-        from res.uefi.build_uefi_ntfs import _build_pe_efi_binary  # type: ignore[import-not-found]
+def _load_verified_uefi_ntfs_image(app_root: Optional[Path] = None) -> bytes:
+    """Load verified upstream UEFI:NTFS image only if present with provenance.json and non-stub size."""
+    import hashlib
+    import json
 
-        (efi_boot / "BOOTX64.EFI").write_bytes(_build_pe_efi_binary("x64"))
-        (efi_boot / "BOOTAA64.EFI").write_bytes(_build_pe_efi_binary("aa64"))
-    except Exception:
-        pass
-    nsh = load_bytes_resource("uefi", "startup.nsh", b"@echo -off\r\necho SmartBoot UEFI:NTFS ready.\r\n")
-    (helper_root / "startup.nsh").write_bytes(nsh)
+    base = app_root or Path(__file__).resolve().parent.parent.parent
+    img_path = base / "res" / "uefi" / "upstream" / "uefi-ntfs.img"
+    prov_path = base / "res" / "uefi" / "upstream" / "provenance.json"
+    if not img_path.is_file() or not prov_path.is_file():
+        return b""
+    try:
+        raw = img_path.read_bytes()
+        manifest = json.loads(prov_path.read_text(encoding="utf-8"))
+        entry = (manifest.get("files") or {}).get("uefi-ntfs.img") or {}
+        expected = str(entry.get("sha256") or "").strip().lower()
+    except (OSError, json.JSONDecodeError):
+        return b""
+    if len(raw) < 256 * 1024 or b"SmartBoot UEFI:NTFS" in raw or len(expected) != 64:
+        return b""
+    if hashlib.sha256(raw).hexdigest().lower() != expected:
+        return b""
+    return raw
+
+
+def has_verified_uefi_ntfs_payload(app_root: Optional[Path] = None) -> bool:
+    return bool(_load_verified_uefi_ntfs_image(app_root))
+
+
+def _populate_uefi_helper_dir(helper_root: Path, log: Optional[Callable[[str], None]] = None) -> None:
+    """Verify upstream UEFI:NTFS helper directory rather than writing stub PE binaries."""
+    efi_boot = helper_root / "EFI" / "BOOT"
+    if not (efi_boot / "BOOTX64.EFI").is_file() and not (efi_boot / "BOOTAA64.EFI").is_file():
+        raise RuntimeError(
+            f"UEFI:NTFS helper partition at {helper_root} is missing genuine upstream EFI binaries."
+        )
     if log:
-        log(f"Populated UEFI:NTFS helper files at {helper_root}.")
+        log(f"Verified UEFI:NTFS helper files at {helper_root}.")
 
 
 def windows_diskpart_script(

@@ -20,9 +20,41 @@ class UsbDevice:
     device_id: str
     description: str
     size: int
+    model: str = ""
+    vendor: str = ""
+    serial: str = ""
+    bus_type: str = ""
+    removable: bool = True
 
     def label(self) -> str:
         return f"{self.description} — {format_size(self.size)} — {self.device_id}"
+
+    def confirmation_token(self) -> str:
+        """Short exact device identifier the user must type before destructive writes."""
+        raw = (self.device_id or "").strip().rstrip("\\/")
+        if not raw:
+            return "CONFIRM"
+        # Windows \\.\PhysicalDrive2 -> PhysicalDrive2; Linux /dev/sdb -> sdb
+        if "\\" in raw:
+            return raw.rsplit("\\", 1)[-1]
+        if "/" in raw:
+            return raw.rsplit("/", 1)[-1]
+        return raw
+
+    def detail_summary(self) -> str:
+        """Multi-line diagnostic identity string for tooltips, logs, and confirmation cards."""
+        model_text = " ".join(part for part in (self.vendor.strip(), (self.model or self.description).strip()) if part)
+        serial_text = self.serial.strip() or "Unavailable"
+        bus_text = self.bus_type.strip().upper() or "Unknown"
+        rem_text = "Yes (Removable)" if self.removable else "No (Fixed / USB HDD)"
+        return (
+            f"Device ID: {self.device_id}\n"
+            f"Model: {model_text or 'USB drive'}\n"
+            f"Serial: {serial_text}\n"
+            f"Bus: {bus_text}\n"
+            f"Size: {format_size(self.size)} ({self.size:,} bytes)\n"
+            f"Removable: {rem_text}"
+        )
 
 
 def format_size(size: int) -> str:
@@ -82,7 +114,8 @@ def _windows_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
     script = (
         "Get-CimInstance Win32_DiskDrive | "
         f"Where-Object {{ {filter_expr} }} | "
-        "Select-Object DeviceID, Model, Size | ConvertTo-Json -Compress"
+        "Select-Object DeviceID, Model, Manufacturer, SerialNumber, InterfaceType, MediaType, Size | "
+        "ConvertTo-Json -Compress"
     )
     raw = str(_run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script])).strip()
     if not raw:
@@ -100,7 +133,23 @@ def _windows_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
         if not device_id or is_system_disk(device_id, platform_override="win32"):
             continue
         model = str(row.get("Model") or "USB drive").strip()
-        devices.append(UsbDevice(device_id, model, _as_int(row.get("Size"))))
+        vendor = str(row.get("Manufacturer") or "").strip()
+        serial = str(row.get("SerialNumber") or "").strip()
+        bus_type = str(row.get("InterfaceType") or "USB").strip()
+        media_type = str(row.get("MediaType") or "").strip()
+        removable = "removable" in media_type.lower() if media_type else False
+        devices.append(
+            UsbDevice(
+                device_id,
+                model,
+                _as_int(row.get("Size")),
+                model=model,
+                vendor=vendor,
+                serial=serial,
+                bus_type=bus_type,
+                removable=removable,
+            )
+        )
     return devices
 
 
@@ -114,7 +163,7 @@ def _linux_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
                 "-J",
                 "-b",
                 "-o",
-                "NAME,PATH,SIZE,TYPE,TRAN,RM,MODEL",
+                "NAME,PATH,SIZE,TYPE,TRAN,RM,MODEL,VENDOR,SERIAL",
             ]
         )
     )
@@ -127,7 +176,8 @@ def _linux_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
         if row.get("type") != "disk":
             continue
         removable = bool(row.get("rm"))
-        usb = str(row.get("tran") or "").lower() == "usb"
+        tran = str(row.get("tran") or "").strip()
+        usb = tran.lower() == "usb"
         if include_usb_hdd:
             if not (removable or usb):
                 continue
@@ -137,8 +187,22 @@ def _linux_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
         device_id = str(row.get("path") or "")
         if not device_id or is_system_disk(device_id, platform_override="linux"):
             continue
-        model = str(row.get("model") or row.get("name") or "USB drive").strip()
-        devices.append(UsbDevice(device_id, model, _as_int(row.get("size"))))
+        model_raw = str(row.get("model") or "").strip()
+        vendor = str(row.get("vendor") or "").strip()
+        serial = str(row.get("serial") or "").strip()
+        description = model_raw or str(row.get("name") or "USB drive").strip()
+        devices.append(
+            UsbDevice(
+                device_id,
+                description,
+                _as_int(row.get("size")),
+                model=model_raw or description,
+                vendor=vendor,
+                serial=serial,
+                bus_type=tran or ("usb" if usb else ""),
+                removable=removable,
+            )
+        )
     return devices
 
 
@@ -162,7 +226,16 @@ def _darwin_devices(include_usb_hdd: bool = False) -> list[UsbDevice]:
         if is_system_disk(dev_path, platform_override="darwin"):
             continue
         name = str(row.get("VolumeName") or identifier)
-        devices.append(UsbDevice(dev_path, name, _as_int(row.get("Size"))))
+        devices.append(
+            UsbDevice(
+                dev_path,
+                name,
+                _as_int(row.get("Size")),
+                model=name,
+                bus_type="external" if not include_usb_hdd else "disk",
+                removable=True,
+            )
+        )
     return devices
 
 

@@ -507,3 +507,93 @@ class AboutDialog(QDialog):
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
         btns.accepted.connect(self.accept)
         layout.addWidget(btns)
+
+
+class DestructiveWriteConfirmDialog(QDialog):
+    """High-safety confirmation dialog displaying full target drive metadata and typed confirmation."""
+
+    def __init__(
+        self,
+        device,
+        *,
+        source_summary: str,
+        scheme: str,
+        target_system: str,
+        filesystem: str,
+        volume_label: str,
+        write_mode: str,
+        verify_after_write: bool,
+        bad_block_desc: str = "",
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Confirm Destructive Write")
+        self.setMinimumWidth(460)
+        self.expected_token = device.confirmation_token()
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        warn_lbl = QLabel(
+            "<b>WARNING:</b> All existing data and partitions on the selected drive "
+            "will be <b>permanently destroyed</b>."
+        )
+        warn_lbl.setWordWrap(True)
+        layout.addWidget(warn_lbl)
+
+        card = QPlainTextEdit()
+        card.setReadOnly(True)
+        card.setMaximumHeight(168)
+        card_lines = [
+            device.detail_summary(),
+            "-" * 42,
+            f"Source: {source_summary}",
+            f"Layout: {scheme.upper()} / {target_system} | FS: {filesystem} | Label: {volume_label}",
+            f"Write mode: {write_mode.upper()} | Post-write verify: {'Yes' if verify_after_write else 'No'}",
+        ]
+        if bad_block_desc:
+            card_lines.append(f"Bad-block check: {bad_block_desc}")
+        card.setPlainText("\n".join(card_lines))
+        layout.addWidget(card)
+
+        if not getattr(device, "removable", True):
+            fixed_note = QLabel(
+                "<b>Notice:</b> This device is reported as a fixed / non-removable USB hard drive. "
+                "Double-check the serial number and size before confirming."
+            )
+            fixed_note.setWordWrap(True)
+            layout.addWidget(fixed_note)
+
+        prompt_lbl = QLabel(f"Type <b>{self.expected_token}</b> to enable erasing this drive:")
+        layout.addWidget(prompt_lbl)
+
+        self.confirm_edit = QLineEdit()
+        self.confirm_edit.setPlaceholderText(self.expected_token)
+        layout.addWidget(self.confirm_edit)
+
+        self._match_hint = QLabel("")
+        self._match_hint.setWordWrap(True)
+        layout.addWidget(self._match_hint)
+
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.ok_button = btns.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_button.setText("ERASE && START")
+        self.ok_button.setEnabled(False)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+        self.confirm_edit.textChanged.connect(self._on_text_changed)
+
+    def _on_text_changed(self, text: str) -> None:
+        matched = text.strip() == self.expected_token
+        self.ok_button.setEnabled(matched)
+        if not text.strip():
+            self._match_hint.setText("")
+        elif matched:
+            self._match_hint.setText("Device identifier matched.")
+        else:
+            self._match_hint.setText(f"Waiting for exact match: {self.expected_token}")
+

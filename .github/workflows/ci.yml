@@ -109,6 +109,7 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ]; then
             SEP=";"
           fi
+          set -o pipefail
           pyinstaller \
             --noconfirm \
             --clean \
@@ -117,10 +118,28 @@ jobs:
             --name SmartBoot \
             --paths src \
             --additional-hooks-dir packaging/hooks \
+            --exclude-module usb.core \
+            --exclude-module usb.backend \
+            --exclude-module usb.util \
+            --exclude-module usb._objfinalizer \
             --icon res/icons/smartboot.ico \
             --add-data "res${SEP}res" \
             --hidden-import res.uefi.build_uefi_ntfs \
-            main.py
+            main.py 2>&1 | tee pyinstaller-build.log
+          if grep -E "_pyinstaller_hooks_contrib[/\\\\]stdhooks[/\\\\]hook-usb\.py" pyinstaller-build.log; then
+            echo "ERROR: pyinstaller-hooks-contrib hook-usb.py ran instead of packaging/hooks/hook-usb.py"
+            exit 1
+          fi
+
+      - name: Run frozen executable smoke test
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ./dist/SmartBoot.exe --smoke-test
+          else
+            chmod +x dist/SmartBoot
+            ./dist/SmartBoot --smoke-test
+          fi
 
       - name: Prepare build artifact bundle
         shell: bash

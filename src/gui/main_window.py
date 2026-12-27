@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from PyQt6.QtCore import QSize, Qt, QTimer
-from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent, QFont, QKeySequence, QShortcut
+from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent, QFont, QKeySequence, QShortcut, QStandardItemModel
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -39,6 +39,7 @@ from bootloader.installer import BootloaderInstaller
 from gui.dialogs import (
     AboutDialog,
     ChecksumDialog,
+    DestructiveWriteConfirmDialog,
     DownloadIsoDialog,
     LogDialog,
     SettingsDialog,
@@ -50,6 +51,7 @@ from gui.icons import get_icon
 from gui.settings import AppSettings, SettingsStore
 from gui.worker import DeviceScanThread, IsoProbeThread, WriteThread
 from imaging.compressed import build_vhd_footer
+from imaging.formatter import check_filesystem_support
 from imaging.iso import ImageInfo
 from imaging.writer import (
     DESTRUCTIVE_BAD_BLOCK_TOKEN,
@@ -340,6 +342,7 @@ class MainWindow(QMainWindow):
         self._writer = ImageWriter(BootloaderInstaller(app_root))
         self._cancel = threading.Event()
         self._closing = False
+        self._pending_close = False
         self._scan_thread: DeviceScanThread | None = None
         self._probe_thread: IsoProbeThread | None = None
         self._write_thread: WriteThread | None = None
@@ -372,6 +375,7 @@ class MainWindow(QMainWindow):
         self._restore_settings()
         self._bind_shortcuts()
         self._apply_theme()
+        self._refresh_os_capabilities()
         self._sync_boot_controls()
 
         if preset.get("image"):
@@ -641,6 +645,10 @@ class MainWindow(QMainWindow):
         self.chk_extended_label = QCheckBox("Create extended label and icon files")
         self.chk_extended_label.setChecked(True)
         self.chk_verify = QCheckBox("Verify written files against source (SHA-256 / DD compare)")
+        self.chk_verify.setToolTip(
+            "Compares raw DD bytes (both uncompressed and compressed streams via streaming SHA-256 read-back) "
+            "or SHA-256 digests against the source ISO manifest when available."
+        )
 
         bb_row = QHBoxLayout()
         self.chk_bad_blocks = QCheckBox("Check device for bad blocks (read-only by default)")
@@ -798,6 +806,10 @@ class MainWindow(QMainWindow):
     def _on_device_changed(self) -> None:
         dev = self._selected_device()
         self.save_vhd_button.setEnabled(dev is not None and not self._write_running())
+        if dev is not None:
+            self.device_combo.setToolTip(dev.detail_summary())
+        else:
+            self.device_combo.setToolTip("")
         if dev and self._image_info and self._image_info.persistence_capable:
             max_gb = max(1, min(32, int(dev.size / (1024 ** 3)) - 4)) if dev.size else 16
             self.persist_slider.setRange(0, max_gb)
@@ -848,6 +860,67 @@ class MainWindow(QMainWindow):
         self.persist_container.setVisible(has_pers)
         self._fit_window_height()
 
+    @staticmethod
+    def _set_combo_item_enabled(combo: QComboBox, index: int, enabled: bool, tooltip: str = "") -> None:
+        model = combo.model()
+        if isinstance(model, QStandardItemModel):
+            item = model.item(index)
+            if item is not None:
+                flags = item.flags()
+                if enabled:
+                    flags |= Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                else:
+                    flags &= ~(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                item.setFlags(flags)
+                item.setToolTip(tooltip)
+                return
+        combo.setItemData(index, tooltip, Qt.ItemDataRole.ToolTipRole)
+
+    def _refresh_os_capabilities(self, platform_override: str | None = None) -> None:
+        """Disable unsupported filesystems and boot modes for the active OS with clear tooltips."""
+        has_uefi_ntfs = self._writer.installer.has_verified_uefi_ntfs()
+        first_enabled_fs = -1
+        for i in range(self.fs_combo.count()):
+            fs_val = str(self.fs_combo.itemData(i) or "")
+            ok, reason = check_filesystem_support(fs_val, platform_override=platform_override)
+            tip = reason
+            if ok and fs_val == "NTFS" and not has_uefi_ntfs:
+                tip = (
+                    "Supported for MBR/BIOS or UEFI systems with native NTFS drivers. "
+                    "Verified UEFI:NTFS chainloader is not bundled; FAT32 with .swm splitting is recommended for GPT/UEFI Windows."
+                )
+            self._set_combo_item_enabled(self.fs_combo, i, ok, tip)
+            if ok and first_enabled_fs < 0:
+                first_enabled_fs = i
+
+        cur_fs_idx = self.fs_combo.currentIndex()
+        if cur_fs_idx >= 0:
+            cur_fs_val = str(self.fs_combo.itemData(cur_fs_idx) or "")
+            cur_ok, cur_reason = check_filesystem_support(cur_fs_val, platform_override=platform_override)
+            if not cur_ok and first_enabled_fs >= 0:
+                fat_idx = self.fs_combo.findData("FAT32")
+                if fat_idx >= 0 and check_filesystem_support("FAT32", platform_override=platform_override)[0]:
+                    self.fs_combo.setCurrentIndex(fat_idx)
+                else:
+                    self.fs_combo.setCurrentIndex(first_enabled_fs)
+                self._append_log(f"Auto-switched filesystem from {cur_fs_val}: {cur_reason}")
+
+        first_enabled_boot = -1
+        for i in range(self.boot_combo.count()):
+            boot_val = str(self.boot_combo.itemData(i) or "")
+            ok, reason = self._writer.installer.check_boot_mode_support(boot_val)
+            self._set_combo_item_enabled(self.boot_combo, i, ok, reason)
+            if ok and first_enabled_boot < 0:
+                first_enabled_boot = i
+
+        cur_boot_idx = self.boot_combo.currentIndex()
+        if cur_boot_idx >= 0:
+            cur_boot_val = str(self.boot_combo.itemData(cur_boot_idx) or "")
+            cur_ok, cur_reason = self._writer.installer.check_boot_mode_support(cur_boot_val)
+            if not cur_ok and first_enabled_boot >= 0:
+                self.boot_combo.setCurrentIndex(first_enabled_boot)
+                self._append_log(f"Auto-switched boot mode from {cur_boot_val}: {cur_reason}")
+
     # ------------------------------------------------------------------
     # Device refresh & Save image
     # ------------------------------------------------------------------
@@ -861,6 +934,7 @@ class MainWindow(QMainWindow):
         thread.devices_ready.connect(self._show_devices)
         thread.scan_failed.connect(self._show_scan_error)
         thread.finished.connect(lambda: self.refresh_button.setEnabled(not self._write_running()))
+        thread.finished.connect(self._on_worker_finished)
         self._scan_thread = thread
         thread.start()
 
@@ -873,14 +947,17 @@ class MainWindow(QMainWindow):
             self.save_vhd_button.setEnabled(False)
             self._set_status("READY")
             return
-        for dev in self._devices:
+        for idx, dev in enumerate(self._devices):
             self.device_combo.addItem(dev.label(), dev.device_id)
+            self.device_combo.setItemData(idx, dev.detail_summary(), Qt.ItemDataRole.ToolTipRole)
         restore_id = self._preset_device_id or prev_id
         if restore_id:
             idx = self.device_combo.findData(restore_id)
             if idx >= 0:
                 self.device_combo.setCurrentIndex(idx)
             self._preset_device_id = None
+        sel = self._selected_device()
+        self.device_combo.setToolTip(sel.detail_summary() if sel else "")
         self.save_vhd_button.setEnabled(True)
         self._set_status(f"READY — {len(self._devices)} USB drive(s) found")
         if self._autostart and self._selected_device() is not None:
@@ -999,6 +1076,7 @@ class MainWindow(QMainWindow):
         self._probe_thread = IsoProbeThread(path, self)
         self._probe_thread.probed.connect(self._on_image_probed)
         self._probe_thread.failed.connect(self._on_probe_failed)
+        self._probe_thread.finished.connect(self._on_worker_finished)
         self._probe_thread.start()
 
     def _on_image_probed(self, info: ImageInfo) -> None:
@@ -1013,7 +1091,8 @@ class MainWindow(QMainWindow):
         else:
             self.scheme_combo.setCurrentIndex(self.scheme_combo.findData("mbr"))
 
-        if info.looks_like_windows and info.has_large_wim:
+        has_uefi_ntfs = self._writer.installer.has_verified_uefi_ntfs()
+        if info.looks_like_windows and info.has_large_wim and (has_uefi_ntfs or self.scheme_combo.currentData() != "gpt"):
             ntfs_idx = self.fs_combo.findData("NTFS")
             if ntfs_idx >= 0:
                 self.fs_combo.setCurrentIndex(ntfs_idx)
@@ -1021,6 +1100,10 @@ class MainWindow(QMainWindow):
             fat_idx = self.fs_combo.findData("FAT32")
             if fat_idx >= 0:
                 self.fs_combo.setCurrentIndex(fat_idx)
+            if info.looks_like_windows and info.has_large_wim and not has_uefi_ntfs:
+                self._append_log(
+                    "Note: UEFI:NTFS driver image is not bundled; defaulted to FAT32 (large install.wim will be split automatically)."
+                )
 
         self.volume_label_edit.setText(info.volume_label or "SMARTBOOT")
         self._on_fs_changed()
@@ -1057,6 +1140,32 @@ class MainWindow(QMainWindow):
             self._warn("No USB drive selected.")
             return
 
+        supported, unsupported_reason = self._writer.installer.check_boot_mode_support(boot_sel)
+        if not supported:
+            self._warn(f"Selected boot mode is unavailable on this host:\n\n{unsupported_reason}")
+            return
+
+        scheme_val = str(self.scheme_combo.currentData())
+        fs_val = str(self.fs_combo.currentData())
+        fs_ok, fs_reason = check_filesystem_support(fs_val)
+        if not fs_ok:
+            self._warn(f"Selected filesystem is unavailable on this host:\n\n{fs_reason}")
+            return
+        has_verified_uefi_ntfs = self._writer.installer.has_verified_uefi_ntfs()
+        if boot_sel == "iso" and fs_val == "NTFS" and scheme_val == "gpt" and not has_verified_uefi_ntfs:
+            ntfs_ans = QMessageBox.warning(
+                self,
+                "UEFI:NTFS Not Bundled",
+                "SmartBoot does not bundle a verified UEFI NTFS driver/chainloader image.\n\n"
+                "GPT + NTFS drives may not boot on UEFI systems without native NTFS firmware support. "
+                "Using FAT32 (with automatic install.wim splitting) is recommended.\n\n"
+                "Continue with plain NTFS anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ntfs_ans != QMessageBox.StandardButton.Yes:
+                return
+
         if sys.platform == "win32" and not is_elevated():
             answer = QMessageBox.question(
                 self,
@@ -1089,14 +1198,28 @@ class MainWindow(QMainWindow):
                 return
             win_custom = wue.get_options()
 
-        answer = QMessageBox.warning(
-            self,
-            "SmartBoot",
-            f"WARNING: ALL DATA ON DEVICE '{device.label()}' WILL BE DESTROYED.\n"
-            "To continue with this operation, click OK. To quit click CANCEL.",
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+        bad_block_mode = str(self.bad_mode_combo.currentData() or "read_only")
+        bad_block_desc = ""
+        if self.chk_bad_blocks.isChecked():
+            passes = int(self.bad_passes_combo.currentData() or 1)
+            bad_block_desc = f"{passes} pass(es), {'DESTRUCTIVE write' if bad_block_mode == 'destructive_write' else 'Read-only (Safe)'}"
+
+        source_summary = (
+            self._selected_image.name if (boot_sel == "iso" and self._selected_image is not None) else boot_sel
         )
-        if answer != QMessageBox.StandardButton.Ok:
+        confirm_dlg = DestructiveWriteConfirmDialog(
+            device,
+            source_summary=source_summary,
+            scheme=scheme_val,
+            target_system=str(self.target_combo.currentData()),
+            filesystem=fs_val,
+            volume_label=self.volume_label_edit.text().strip() or "SMARTBOOT",
+            write_mode=write_mode,
+            verify_after_write=self.chk_verify.isChecked(),
+            bad_block_desc=bad_block_desc,
+            parent=self,
+        )
+        if confirm_dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
         bad_block_mode = str(self.bad_mode_combo.currentData() or "read_only")
@@ -1127,10 +1250,10 @@ class MainWindow(QMainWindow):
         request = WriteRequest(
             image=image_path,
             device=device,
-            scheme=str(self.scheme_combo.currentData()),
+            scheme=scheme_val,
             boot_selection=boot_sel,
             target_system=str(self.target_combo.currentData()),
-            filesystem=str(self.fs_combo.currentData()),
+            filesystem=fs_val,
             volume_label=self.volume_label_edit.text().strip() or "SMARTBOOT",
             cluster_size=self.cluster_combo.currentData(),
             quick_format=self.chk_quick_format.isChecked(),
@@ -1147,7 +1270,7 @@ class MainWindow(QMainWindow):
             use_smartboot_mbr=self.chk_smartboot_mbr.isChecked(),
             smartboot_mbr_bios_id=str(self.bios_id_combo.currentData() or "0x80"),
             verify_after_write=self.chk_verify.isChecked(),
-            uefi_ntfs_helper=(str(self.fs_combo.currentData()) == "NTFS" and str(self.scheme_combo.currentData()) == "gpt"),
+            uefi_ntfs_helper=(fs_val == "NTFS" and scheme_val == "gpt" and has_verified_uefi_ntfs),
             force_zero_wipe=self._force_zero_wipe,
         )
 
@@ -1155,6 +1278,7 @@ class MainWindow(QMainWindow):
         thread.progress.connect(self._on_write_progress)
         thread.message.connect(self._append_log)
         thread.finished_with.connect(self._finish_write)
+        thread.finished.connect(self._on_worker_finished)
         self._write_thread = thread
         thread.start()
 
@@ -1179,7 +1303,8 @@ class MainWindow(QMainWindow):
             self._set_status("READY")
         else:
             self._set_status(message)
-            QMessageBox.warning(self, "SmartBoot", message)
+            if not self._pending_close and not self._closing:
+                QMessageBox.warning(self, "SmartBoot", message)
 
     # ------------------------------------------------------------------
     # Toolbar dialogs & helpers
@@ -1326,18 +1451,40 @@ class MainWindow(QMainWindow):
     def _warn(self, message: str) -> None:
         QMessageBox.warning(self, "SmartBoot", message)
 
+    def _active_threads(self) -> list:
+        active = []
+        for attr in ("_scan_thread", "_probe_thread", "_write_thread"):
+            thread = getattr(self, attr, None)
+            if thread is not None and thread.isRunning():
+                active.append(thread)
+        return active
+
+    def _on_worker_finished(self) -> None:
+        if self._pending_close and not self._active_threads():
+            QTimer.singleShot(0, self.close)
+
     def closeEvent(self, event) -> None:
+        self._cancel.set()
+        # Allow quick read-only background workers to wind down cooperatively without force-termination
+        for attr in ("_scan_thread", "_probe_thread"):
+            thread = getattr(self, attr, None)
+            if thread is not None and thread.isRunning():
+                thread.wait(250)
+
+        if self._active_threads():
+            # SB-13: Never force-terminate active write/disk threads; keep UI in a controlled wait state
+            self._pending_close = True
+            self.start_button.setEnabled(False)
+            self.close_button.setEnabled(False)
+            self._set_status("Cancelling — waiting for disk operation to finish safely…")
+            event.ignore()
+            return
+
         self._closing = True
         self._elapsed_timer.stop()
         self._log_dialog.close()
         self._save_settings()
-        self._cancel.set()
         for attr in ("_scan_thread", "_probe_thread", "_write_thread"):
-            thread = getattr(self, attr, None)
-            if thread is not None and thread.isRunning():
-                if not thread.wait(5000):
-                    thread.terminate()
-                    thread.wait(1000)
             setattr(self, attr, None)
         super().closeEvent(event)
 

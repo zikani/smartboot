@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import struct
 import time
 from dataclasses import dataclass
@@ -14,6 +15,21 @@ from imaging.compressed import is_compressed_image, open_image_stream
 
 SECTOR_SIZE = 2048
 _JOLIET_ESCAPES = (b"%/@", b"%/C", b"%/E")
+
+MAX_ISO_DEPTH = 64
+MAX_ISO_RECORDS = 100_000
+MAX_ISO_FILE_BYTES = 16 * 1024 ** 3
+MAX_ISO_TOTAL_BYTES = 64 * 1024 ** 3
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 
 class ImageKind(Enum):
@@ -37,11 +53,13 @@ class ImageInfo:
     persistence_capable: bool = False
     persistence_label: str = "writable"
     has_large_wim: bool = False
+    size_known: bool = True
+    container_size: int = 0
 
     def describe(self) -> str:
         parts = ["ISO 9660" if self.kind is ImageKind.ISO9660 else "raw image"]
         if self.is_compressed:
-            parts.append("compressed stream")
+            parts.append("compressed stream" if self.size_known else "compressed stream (expanded size unverified)")
         if self.is_joliet:
             parts.append("Joliet")
         if self.is_hybrid:
@@ -79,7 +97,8 @@ def probe_image(path: Path) -> ImageInfo:
     compressed = is_compressed_image(path)
     with open_image_stream(path) as (handle, stream_size):
         sample = handle.read(2 * 1024 * 1024)
-        effective_size = stream_size if stream_size > 0 else disk_size
+        size_known = stream_size > 0
+        effective_size = stream_size if size_known else 0
 
     kind = ImageKind.RAW
     volume_label = ""
@@ -154,7 +173,8 @@ def probe_image(path: Path) -> ImageInfo:
         or any(d in low_name for d in ("ubuntu", "mint", "pop", "zorin"))
     )
     persistence_label = "persistence" if is_debian_live else "writable"
-    has_large_wim = looks_like_windows and effective_size > 4 * 1024 ** 3
+    check_size = effective_size if size_known else disk_size
+    has_large_wim = looks_like_windows and check_size > 4 * 1024 ** 3
 
     if not volume_label:
         volume_label = path.stem[:32]
@@ -174,11 +194,50 @@ def probe_image(path: Path) -> ImageInfo:
         persistence_capable=persistence_capable,
         persistence_label=persistence_label,
         has_large_wim=has_large_wim,
+        size_known=size_known,
+        container_size=disk_size,
     )
 
 
-def _collect_iso_entries(f, iso_size: int) -> tuple[bool, int, list[tuple[str, int, int]]]:
-    """Locate ISO9660/Joliet root descriptor and enumerate (rel_path, lba, size) files."""
+def _validate_iso_entry_name(raw_name: str) -> str:
+    """Validate and sanitize a single ISO9660/Joliet entry name, failing closed on traversal or reserved names."""
+    if "\x00" in raw_name or any(ord(ch) < 0x20 for ch in raw_name):
+        raise ValueError(f"Unsafe control or NUL byte in ISO entry name: {raw_name!r}")
+
+    name = raw_name.split(";", 1)[0] if ";" in raw_name else raw_name
+    if not name:
+        raise ValueError("Empty ISO entry name.")
+
+    if name.startswith(("/", "\\")):
+        raise ValueError(f"Refusing absolute/UNC path in ISO entry: {raw_name!r}")
+
+    # Normalize to canonical forward slash before component inspection
+    canonical = name.replace("\\", "/")
+    if re.match(r"^[A-Za-z]:", canonical) or ":" in canonical:
+        raise ValueError(f"Refusing drive prefix or colon in ISO entry: {raw_name!r}")
+    if "/" in canonical:
+        raise ValueError(f"Refusing path separator inside ISO entry name: {raw_name!r}")
+    if canonical in (".", ".."):
+        raise ValueError(f"Refusing traversal segment in ISO entry: {raw_name!r}")
+    if canonical.endswith((".", " ")):
+        raise ValueError(f"Refusing trailing dot/space in ISO entry name: {raw_name!r}")
+
+    stem = canonical.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"Refusing reserved OS device filename in ISO entry: {raw_name!r}")
+    return canonical
+
+
+def _collect_iso_entries(
+    f,
+    iso_size: int,
+    *,
+    max_depth: int = MAX_ISO_DEPTH,
+    max_records: int = MAX_ISO_RECORDS,
+    max_file_bytes: int = MAX_ISO_FILE_BYTES,
+    max_total_bytes: int = MAX_ISO_TOTAL_BYTES,
+) -> tuple[bool, int, list[tuple[str, int, int]]]:
+    """Locate ISO9660/Joliet root descriptor and safely enumerate (rel_path, lba, size) files."""
     root_lba = 0
     root_size = 0
     joliet_lba = 0
@@ -208,52 +267,109 @@ def _collect_iso_entries(f, iso_size: int) -> tuple[bool, int, list[tuple[str, i
         return False, 0, []
 
     files: list[tuple[str, int, int]] = []
-    dirs: list[str] = []
+    visited_dir_lbas: set[int] = set()
+    seen_rel_paths: set[str] = set()
+    record_count = 0
+    total_file_bytes = 0
 
-    def collect(lba: int, size: int, rel_prefix: str) -> None:
+    def _validate_extent(lba: int, size: int, label: str, *, allow_zero_lba: bool = False) -> None:
+        if lba < 0 or size < 0:
+            raise ValueError(f"Negative ISO extent on {label}: lba={lba}, size={size}")
+        if size > 0 and lba == 0 and not allow_zero_lba:
+            raise ValueError(f"Invalid LBA 0 for non-empty ISO entry {label}")
         if (lba * SECTOR_SIZE + size) > iso_size:
-            return
+            raise ValueError(
+                f"Out-of-bounds ISO extent for {label}: "
+                f"{lba * SECTOR_SIZE + size} > image size {iso_size}"
+            )
+
+    def collect(lba: int, size: int, rel_prefix: str, depth: int) -> None:
+        nonlocal record_count, total_file_bytes
+        if depth > max_depth:
+            raise ValueError(f"ISO directory recursion depth exceeded limit ({max_depth}).")
+        _validate_extent(lba, size, rel_prefix or "<root>")
+        if size > max_file_bytes:
+            raise ValueError(f"ISO directory extent exceeds size cap ({size} > {max_file_bytes}).")
+        if lba in visited_dir_lbas:
+            raise ValueError(f"ISO directory cycle or repeated directory extent detected at LBA {lba}.")
+        visited_dir_lbas.add(lba)
+
         f.seek(lba * SECTOR_SIZE)
         data = f.read(size)
+        if len(data) < size:
+            raise ValueError(
+                f"Truncated ISO directory extent at LBA {lba}: expected {size} bytes, got {len(data)}."
+            )
         pos = 0
         while pos < len(data):
             rec_len = data[pos]
             if rec_len == 0:
                 pos = ((pos // SECTOR_SIZE) + 1) * SECTOR_SIZE
                 continue
+            if rec_len < 34:
+                raise ValueError(f"Malformed ISO directory record length ({rec_len} < 34) at pos {pos}.")
             if pos + rec_len > len(data):
-                break
+                raise ValueError(
+                    f"Malformed ISO directory record exceeds extent bounds ({pos + rec_len} > {len(data)})."
+                )
             rec = data[pos : pos + rec_len]
             pos += rec_len
-            if len(rec) < 34:
-                continue
             child_lba = struct.unpack("<I", rec[2:6])[0]
             child_size = struct.unpack("<I", rec[10:14])[0]
             flags = rec[25]
             name_len = rec[32]
+            if 33 + name_len > rec_len:
+                raise ValueError(
+                    f"Malformed ISO directory record: identifier length {name_len} exceeds record length {rec_len}."
+                )
             raw_name = rec[33 : 33 + name_len]
             if raw_name in (b"\x00", b"\x01"):
                 continue
+
+            record_count += 1
+            if record_count > max_records:
+                raise ValueError(f"ISO directory record count exceeded limit ({max_records}).")
+
             if use_joliet:
                 if len(raw_name) % 2 == 1:
                     raw_name = raw_name[:-1]
-                name = raw_name.decode("utf-16-be", errors="ignore").rstrip("\x00")
+                decoded = raw_name.decode("utf-16-be", errors="strict").rstrip("\x00")
             else:
-                name = raw_name.decode("ascii", errors="ignore")
-            if ";" in name:
-                name = name.split(";", 1)[0]
-            name = name.strip("/\\")
-            if not name or ".." in name.split("/"):
-                continue
+                decoded = raw_name.decode("ascii", errors="strict")
+
+            name = _validate_iso_entry_name(decoded)
             rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if rel in seen_rel_paths:
+                raise ValueError(f"Duplicate ISO path entry detected: {rel}")
+            seen_rel_paths.add(rel)
+
             if flags & 0x02:
-                dirs.append(rel)
-                collect(child_lba, child_size, rel)
+                collect(child_lba, child_size, rel, depth + 1)
             else:
+                _validate_extent(child_lba, child_size, rel)
+                if child_size > max_file_bytes:
+                    raise ValueError(
+                        f"ISO file '{rel}' exceeds per-file size cap ({child_size} > {max_file_bytes})."
+                    )
+                total_file_bytes += child_size
+                if total_file_bytes > max_total_bytes:
+                    raise ValueError(
+                        f"ISO total expanded size exceeded cap ({total_file_bytes} > {max_total_bytes})."
+                    )
                 files.append((rel, child_lba, child_size))
 
-    collect(start_lba, start_size, "")
+    collect(start_lba, start_size, "", 0)
     return True, start_lba, files
+
+
+def _resolve_extraction_path(dest_root: Path, rel: str) -> Path:
+    parts = rel.split("/")
+    if not parts or any(p in ("", ".", "..") or "\\" in p or ":" in p for p in parts):
+        raise ValueError(f"Refusing unsafe extraction relative path: {rel!r}")
+    candidate = (dest_root / Path(*parts)).resolve()
+    if candidate == dest_root or not candidate.is_relative_to(dest_root):
+        raise ValueError(f"ISO extraction path escapes target root: {rel!r}")
+    return candidate
 
 
 def build_iso_file_manifest(
@@ -280,7 +396,10 @@ def build_iso_file_manifest(
                     raise InterruptedError("ISO manifest scan cancelled.")
                 chunk = f.read(min(1024 * 1024, remaining))
                 if not chunk:
-                    break
+                    raise ValueError(
+                        f"Truncated ISO file extent while hashing '{rel}': "
+                        f"expected {fsize} bytes, got {fsize - remaining}."
+                    )
                 h.update(chunk)
                 remaining -= len(chunk)
             manifest[rel] = h.hexdigest()
@@ -298,40 +417,53 @@ def extract_iso_python(
     if not iso_path.is_file():
         return False, f"ISO not found: {iso_path}"
     dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
     iso_size = iso_path.stat().st_size
 
-    with iso_path.open("rb") as f:
-        ok, _start_lba, files_to_extract = _collect_iso_entries(f, iso_size)
-        if not ok:
-            return False, "No valid ISO9660/Joliet root directory found."
+    try:
+        with iso_path.open("rb") as f:
+            ok, _start_lba, files_to_extract = _collect_iso_entries(f, iso_size)
+            if not ok:
+                return False, "No valid ISO9660/Joliet root directory found."
 
-        total_bytes = sum(item[2] for item in files_to_extract) or 1
-        written = 0
-        for rel, lba, fsize in files_to_extract:
-            if cancel_check and cancel_check():
-                return False, "ISO extraction cancelled."
-            out_path = dest_dir / rel
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            f.seek(lba * SECTOR_SIZE)
-            remaining = fsize
-            h = hashlib.sha256() if manifest_out is not None else None
-            with out_path.open("wb") as out:
-                while remaining > 0:
-                    if cancel_check and cancel_check():
-                        return False, "ISO extraction cancelled."
-                    chunk = f.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    if h is not None:
-                        h.update(chunk)
-                    remaining -= len(chunk)
-                    written += len(chunk)
-            if h is not None and manifest_out is not None:
-                manifest_out[rel] = h.hexdigest()
-            if progress_cb:
-                pct = min(98, int((written * 100) / total_bytes))
-                progress_cb(pct, f"Extracting {rel}… {pct}%")
+            total_bytes = sum(item[2] for item in files_to_extract) or 1
+            written = 0
+            for rel, lba, fsize in files_to_extract:
+                if cancel_check and cancel_check():
+                    return False, "ISO extraction cancelled."
+                out_path = _resolve_extraction_path(dest_root, rel)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                f.seek(lba * SECTOR_SIZE)
+                remaining = fsize
+                h = hashlib.sha256() if manifest_out is not None else None
+                try:
+                    with out_path.open("wb") as out:
+                        while remaining > 0:
+                            if cancel_check and cancel_check():
+                                raise InterruptedError("ISO extraction cancelled.")
+                            chunk = f.read(min(1024 * 1024, remaining))
+                            if not chunk:
+                                raise ValueError(
+                                    f"Truncated ISO file extent for '{rel}': "
+                                    f"expected {fsize} bytes, got {fsize - remaining}."
+                                )
+                            out.write(chunk)
+                            if h is not None:
+                                h.update(chunk)
+                            remaining -= len(chunk)
+                            written += len(chunk)
+                except Exception:
+                    out_path.unlink(missing_ok=True)
+                    raise
+                if h is not None and manifest_out is not None:
+                    manifest_out[rel] = h.hexdigest()
+                if progress_cb:
+                    pct = min(98, int((written * 100) / total_bytes))
+                    progress_cb(pct, f"Extracting {rel}… {pct}%")
+    except InterruptedError as exc:
+        return False, str(exc)
+    except (ValueError, UnicodeDecodeError) as exc:
+        return False, f"ISO extraction rejected unsafe or malformed image: {exc}"
 
     return True, f"Extracted {len(files_to_extract)} files via built-in ISO9660/Joliet reader."
 

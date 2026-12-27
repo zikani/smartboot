@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import bz2
 import gzip
 import json
+import lzma
 import os
 import shutil
 import struct
@@ -21,10 +23,10 @@ sys.path.insert(0, str(ROOT / "src"))
 
 _TEST_QT_APP = None
 
-from bootloader.installer import BootloaderInstaller, build_mbr_boot_code, validate_pe_efi_binary
+from bootloader.installer import BootloaderInstaller, BootloaderInstallError, build_mbr_boot_code, validate_pe_efi_binary
 from gui.settings import AppSettings, SettingsStore
-from imaging.compressed import build_vhd_footer, is_compressed_image, open_image_stream
-from imaging.device import DeviceError, LinuxDeviceBackend, detect_device_locks, release_device_locks
+from imaging.compressed import build_vhd_footer, is_compressed_image, open_image_stream, preflight_stream_size
+from imaging.device import DarwinDeviceBackend, DeviceError, LinuxDeviceBackend, WindowsDeviceBackend, detect_device_locks, release_device_locks
 from imaging.downloader import OFFICIAL_ISO_CATALOG, download_image_file
 from imaging.formatter import (
     DiskFormatter,
@@ -230,48 +232,160 @@ class TestSmartBootFeatures(unittest.TestCase):
             self.assertEqual(count, 1)
             self.assertGreater(total, 50)
 
+    @staticmethod
+    def _make_valid_pe_efi_bytes(machine: int = 0x8664, total_size: int = 4096) -> bytes:
+        buf = bytearray(max(total_size, 0x200))
+        buf[0:2] = b"MZ"
+        pe_off = 0x80
+        struct.pack_into("<I", buf, 0x3C, pe_off)
+        buf[pe_off : pe_off + 4] = b"PE\x00\x00"
+        struct.pack_into("<HHIIIHH", buf, pe_off + 4, machine, 1, 0, 0, 0, 0x70, 0x202E)
+        opt_off = pe_off + 24
+        struct.pack_into("<H", buf, opt_off, 0x020B)
+        struct.pack_into("<I", buf, opt_off + 16, 0x1000)
+        struct.pack_into("<H", buf, opt_off + 68, 10)  # EFI Application
+        return bytes(buf)
+
     def test_bootloader_mbr_and_pe_efi(self) -> None:
         mbr = build_mbr_boot_code(0x82)
         self.assertEqual(len(mbr), 440)
         self.assertIn(b"SMARTBOOT_MBR", mbr)
         self.assertIn(bytes([0xB2, 0x82]), mbr)
-        self.assertIn(b"\xB4\x42\xCD\x13", mbr)  # Full INT 13h LBA DAP loop in inline fallback
-
-        from res.uefi.build_uefi_ntfs import _build_pe_efi_binary
+        self.assertIn(b"\xB4\x42\xCD\x13", mbr)  # Full INT 13h LBA DAP loop
 
         with tempfile.TemporaryDirectory() as tmp:
             efi = Path(tmp) / "bootx64.efi"
-            efi.write_bytes(_build_pe_efi_binary("x64"))
+            efi.write_bytes(self._make_valid_pe_efi_bytes(0x8664))
             self.assertTrue(validate_pe_efi_binary(efi))
             aa64 = Path(tmp) / "bootaa64.efi"
-            aa64.write_bytes(_build_pe_efi_binary("aa64"))
+            aa64.write_bytes(self._make_valid_pe_efi_bytes(0xAA64))
             self.assertTrue(validate_pe_efi_binary(aa64))
 
             inst = BootloaderInstaller(ROOT)
-            for boot_sel, expected_files in (
-                ("freedos", ("KERNEL.SYS", "COMMAND.COM", "AUTOEXEC.BAT", "FDCONFIG.SYS")),
-                ("msdos", ("IO.SYS", "MSDOS.SYS", "COMMAND.COM", "CONFIG.SYS", "AUTOEXEC.BAT")),
-                ("syslinux4", ("boot/syslinux/ldlinux.sys", "boot/syslinux/menu.c32", "boot/syslinux/syslinux.cfg")),
-                ("syslinux", ("boot/syslinux/ldlinux.sys", "boot/syslinux/menu.c32", "boot/syslinux/syslinux.cfg")),
-                ("grub2", ("boot/grub/grub.cfg", "boot/grub/menu.lst")),
-                ("grub4dos", ("grldr", "menu.lst")),
-                ("reactos", ("freeldr.sys", "freeldr.ini")),
-                ("uefi_shell", ("EFI/BOOT/BOOTX64.EFI", "EFI/BOOT/BOOTAA64.EFI", "startup.nsh")),
-            ):
-                sub = Path(tmp) / boot_sel
-                sub.mkdir()
+            self.assertFalse(inst.has_verified_uefi_ntfs())
+
+            # SB-11: Missing genuine upstream binaries/tools MUST fail closed (never write demo stubs)
+            with mock.patch("shutil.which", return_value=None):
+                for boot_sel in (
+                    "freedos",
+                    "msdos",
+                    "syslinux4",
+                    "syslinux",
+                    "grub2",
+                    "grub4dos",
+                    "reactos",
+                    "uefi_shell",
+                ):
+                    supported, reason = inst.check_boot_mode_support(boot_sel)
+                    if boot_sel in ("freedos", "syslinux4", "syslinux", "grub2", "uefi_shell"):
+                        # Note: if host OS doesn't happen to have /usr/share/freedos or edk2-shell, check fails cleanly
+                        pass
+                    sub = Path(tmp) / f"missing_{boot_sel}"
+                    sub.mkdir()
+                    with mock.patch.dict(os.environ, {}, clear=False):
+                        if boot_sel == "freedos" and Path("/usr/share/freedos").exists():
+                            continue
+                        if boot_sel == "uefi_shell" and (
+                            Path("/usr/share/edk2-shell").exists()
+                            or Path("/usr/share/ovmf").exists()
+                            or Path("/usr/share/qemu").exists()
+                        ):
+                            pass
+                        with mock.patch("bootloader.installer.BootloaderInstaller._find_uefi_shell_binaries", return_value=None), mock.patch(
+                            "bootloader.installer.BootloaderInstaller._find_freedos_binaries", return_value=(None, None)
+                        ):
+                            with self.assertRaises(BootloaderInstallError, msg=f"{boot_sel} must fail closed when unbundled"):
+                                inst.install(
+                                    UsbDevice("/dev/nonexistent_smartboot", "Test", 8 * 1024**3),
+                                    sub,
+                                    boot_sel,
+                                    "mbr",
+                                    use_smartboot_mbr=False,
+                                )
+
+            # Tiny/stub binaries must be rejected even if supplied via env dir
+            stub_dos = Path(tmp) / "stub_dos"
+            stub_dos.mkdir()
+            (stub_dos / "KERNEL.SYS").write_bytes(b"SmartBoot FreeDOS Kernel")
+            (stub_dos / "COMMAND.COM").write_bytes(b"SmartBoot FreeDOS Command")
+            with mock.patch.dict(os.environ, {"SMARTBOOT_FREEDOS_DIR": str(stub_dos)}):
+                with self.assertRaises(BootloaderInstallError):
+                    inst.install(
+                        UsbDevice("/dev/nonexistent_smartboot", "Test", 8 * 1024**3),
+                        Path(tmp) / "out_stub_dos",
+                        "freedos",
+                        "mbr",
+                        use_smartboot_mbr=False,
+                    )
+
+            # Genuine size-validated FreeDOS and UEFI Shell binaries succeed cleanly
+            real_dos = Path(tmp) / "real_dos"
+            real_dos.mkdir()
+            (real_dos / "KERNEL.SYS").write_bytes(b"MZ" + b"\x90" * (24 * 1024))
+            (real_dos / "COMMAND.COM").write_bytes(b"\xEB\x10" + b"\x90" * (24 * 1024))
+            out_fd = Path(tmp) / "out_real_dos"
+            out_fd.mkdir()
+            with mock.patch.dict(os.environ, {"SMARTBOOT_FREEDOS_DIR": str(real_dos)}):
                 inst.install(
                     UsbDevice("/dev/nonexistent_smartboot", "Test", 8 * 1024**3),
-                    sub,
-                    boot_sel,
+                    out_fd,
+                    "freedos",
                     "mbr",
                     use_smartboot_mbr=False,
                 )
-                for rel in expected_files:
-                    self.assertTrue((sub / rel).is_file(), f"{boot_sel} missing {rel}")
-                    self.assertGreater((sub / rel).stat().st_size, 0)
-            self.assertTrue(validate_pe_efi_binary(Path(tmp) / "uefi_shell" / "EFI/BOOT/BOOTX64.EFI"))
-            self.assertTrue(validate_pe_efi_binary(Path(tmp) / "uefi_shell" / "EFI/BOOT/BOOTAA64.EFI"))
+            for rel in ("KERNEL.SYS", "COMMAND.COM", "AUTOEXEC.BAT", "FDCONFIG.SYS"):
+                self.assertTrue((out_fd / rel).is_file())
+
+            real_shell = Path(tmp) / "real_shell"
+            real_shell.mkdir()
+            (real_shell / "BOOTX64.EFI").write_bytes(self._make_valid_pe_efi_bytes(0x8664, 40 * 1024))
+            (real_shell / "BOOTAA64.EFI").write_bytes(self._make_valid_pe_efi_bytes(0xAA64, 40 * 1024))
+            out_sh = Path(tmp) / "out_shell"
+            out_sh.mkdir()
+            with mock.patch.dict(os.environ, {"SMARTBOOT_UEFI_SHELL_DIR": str(real_shell)}):
+                inst.install(
+                    UsbDevice("/dev/nonexistent_smartboot", "Test", 8 * 1024**3),
+                    out_sh,
+                    "uefi_shell",
+                    "gpt",
+                    use_smartboot_mbr=False,
+                )
+            self.assertTrue(validate_pe_efi_binary(out_sh / "EFI/BOOT/BOOTX64.EFI"))
+            self.assertTrue(validate_pe_efi_binary(out_sh / "EFI/BOOT/BOOTAA64.EFI"))
+
+            # Syslinux/GRUB non-zero exit codes raise BootloaderInstallError and never log success
+            sys_mods = Path(tmp) / "sys_mods"
+            sys_mods.mkdir()
+            (sys_mods / "menu.c32").write_bytes(b"\x7fELF" + b"\x00" * 8192)
+            out_sys = Path(tmp) / "out_sys"
+            out_sys.mkdir()
+            sys_logs: list[str] = []
+            with (
+                mock.patch("shutil.which", side_effect=lambda n: "/usr/bin/syslinux" if n == "syslinux" else None),
+                mock.patch.dict(os.environ, {"SMARTBOOT_SYSLINUX_DIR": str(sys_mods)}),
+                mock.patch("os.path.exists", return_value=True),
+                mock.patch("bootloader.installer.BootloaderInstaller._run_tool", return_value=subprocess.CompletedProcess(["syslinux"], 1, "", "vbr err")),
+            ):
+                with self.assertRaises(BootloaderInstallError):
+                    inst.install(
+                        UsbDevice("/dev/sdb", "USB", 8 * 1024**3),
+                        out_sys,
+                        "syslinux",
+                        "mbr",
+                        use_smartboot_mbr=False,
+                        log=sys_logs.append,
+                    )
+            self.assertFalse(any("Installed and verified Syslinux" in m for m in sys_logs))
+
+            # Unverified UEFI:NTFS helper must be rejected by DiskFormatter
+            with self.assertRaises(RuntimeError):
+                DiskFormatter("linux").format_device(
+                    UsbDevice("/dev/sdb", "USB", 16 * 1024**3),
+                    "gpt",
+                    "NTFS",
+                    "WIN11",
+                    uefi_ntfs_helper=True,
+                )
 
     def test_system_disk_always_refused(self) -> None:
         writer = ImageWriter(BootloaderInstaller(ROOT))
@@ -490,12 +604,18 @@ class TestSmartBootFeatures(unittest.TestCase):
         self.assertIn(b"SMARTBOOT_MBR", mbr_bytes)
         self.assertIn(b"\xB4\x42\xCD\x13", mbr_bytes)
 
-        # Real FAT12 UEFI:NTFS helper image containing BOOTX64.EFI + startup.nsh
-        uefi_img = load_bytes_resource("uefi", "uefi-ntfs.img", app_root=ROOT)
-        self.assertEqual(len(uefi_img), 1024 * 1024)
-        self.assertEqual(uefi_img[510:512], b"\x55\xAA")
-        self.assertIn(b"UEFI_NTFS", uefi_img[:512])
-        self.assertIn(b"BOOTX64 EFI", uefi_img)
+        # SB-11/SB-14: Stub bootloader payloads must not be bundled in res/ or manifest.json
+        for stub_rel in (
+            ("uefi", "uefi-ntfs.img"),
+            ("freedos", "KERNEL.SYS"),
+            ("freedos", "COMMAND.COM"),
+            ("syslinux", "ldlinux.sys"),
+            ("syslinux", "menu.c32"),
+            ("grub2", "boot.img"),
+        ):
+            self.assertFalse((ROOT / "res").joinpath(*stub_rel).exists(), f"Stub payload {stub_rel} should be removed")
+            self.assertNotIn("/".join(stub_rel), manifest_assets)
+        self.assertFalse((ROOT / "res" / "loc").exists(), "res/loc should be removed")
 
         self.assertIn("<svg", load_text_resource("icons", "smartboot.svg", app_root=ROOT))
         self.assertTrue(load_bytes_resource("icons", "smartboot.ico", app_root=ROOT).startswith(b"\x00\x00\x01\x00"))
@@ -910,6 +1030,788 @@ class TestSmartBootFeatures(unittest.TestCase):
             released, details = release_device_locks(UsbDevice("/dev/sdb", "USB", 8 * 1024**3), ROOT)
             self.assertEqual(released, 0)
             self.assertTrue(any("busy" in d.lower() for d in details))
+
+    def test_sb09_compressed_expanded_size_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            target = tmp_dir / "target_usb.img"
+            target_size = 64 * 1024
+            sentinel = b"\x3C" * target_size
+            target.write_bytes(sentinel)
+            dev = UsbDevice(str(target), "Small USB", target_size)
+            writer = ImageWriter(BootloaderInstaller(ROOT))
+
+            payload = b"\x00" * (256 * 1024)  # 4x target capacity, compresses down to a few hundred bytes
+            cases = [
+                ("bomb.img.gz", gzip.compress(payload)),
+                ("bomb.img.bz2", bz2.compress(payload)),
+                ("bomb.img.xz", lzma.compress(payload)),
+            ]
+            for name, compressed_bytes in cases:
+                self.assertLess(len(compressed_bytes), target_size)
+                img_path = tmp_dir / name
+                img_path.write_bytes(compressed_bytes)
+
+                info = probe_image(img_path)
+                self.assertTrue(info.is_compressed)
+                self.assertFalse(info.size_known)
+                self.assertEqual(info.size, 0)
+
+                # Preflight check catches expanded stream size > target capacity BEFORE opening/writing device
+                with mock.patch("imaging.writer.open_device") as mock_open:
+                    with self.assertRaises(ValueError, msg=f"{name} should fail expanded size preflight"):
+                        writer.run(
+                            WriteRequest(image=img_path, device=dev, scheme="mbr"),
+                            lambda _: None,
+                            lambda _: None,
+                            threading.Event(),
+                        )
+                    mock_open.assert_not_called()
+                self.assertEqual(target.read_bytes(), sentinel)
+
+            # Direct per-chunk capacity guard in _write_raw_dd stops before writing out-of-range bytes
+            exact_gz = tmp_dir / "direct_guard.img.gz"
+            exact_gz.write_bytes(gzip.compress(b"A" * (96 * 1024)))
+            with mock.patch("imaging.writer.CHUNK_SIZE", 32 * 1024):
+                with self.assertRaises(ValueError) as ctx:
+                    writer._write_raw_dd(
+                        WriteRequest(image=exact_gz, device=dev, scheme="mbr"),
+                        96 * 1024,
+                        lambda _: None,
+                        lambda _: None,
+                        threading.Event(),
+                    )
+            self.assertIn("partial_written=", str(ctx.exception))
+            self.assertLessEqual(target.stat().st_size, target_size)
+
+            # Mocked zst decompression failure raises RuntimeError cleanly
+            zst_path = tmp_dir / "bad.img.zst"
+            zst_path.write_bytes(b"\x28\xB5\x2F\xFD")
+            fake_proc = mock.MagicMock()
+            fake_proc.stdout = mock.MagicMock()
+            fake_proc.stdout.read.side_effect = [b"chunk", b""]
+            fake_proc.stderr = mock.MagicMock()
+            fake_proc.stderr.read.return_value = b"corrupt zstd frame"
+            fake_proc.wait.return_value = 1
+            fake_proc.poll.return_value = 1
+            with (
+                mock.patch("shutil.which", return_value="/usr/bin/zstd"),
+                mock.patch("subprocess.Popen", return_value=fake_proc),
+            ):
+                with self.assertRaises(RuntimeError):
+                    preflight_stream_size(zst_path, max_bytes=target_size)
+
+    def test_sb10_iso_traversal_cycles_and_bounds(self) -> None:
+        from imaging.iso import build_iso_file_manifest
+
+        def _make_custom_iso(
+            path: Path,
+            entry_name: bytes,
+            *,
+            entry_lba: int = 19,
+            entry_size: int = 12,
+            entry_flags: int = 0x00,
+            file_bytes: bytes = b"payload-data",
+            extra_pvd_root_lba: int = 18,
+            total_sectors: int = 22,
+            override_rec_len: int | None = None,
+            override_name_len: int | None = None,
+        ) -> None:
+            sector = 2048
+            buf = bytearray(total_sectors * sector)
+            pvd = 16 * sector
+            buf[pvd] = 1
+            buf[pvd + 1 : pvd + 6] = b"CD001"
+            buf[pvd + 6] = 1
+            buf[pvd + 40 : pvd + 72] = b"MAL_ISO".ljust(32, b" ")
+            struct.pack_into("<I", buf, pvd + 158, extra_pvd_root_lba)
+            struct.pack_into("<I", buf, pvd + 166, sector)
+            buf[17 * sector] = 255
+            buf[17 * sector + 1 : 17 * sector + 6] = b"CD001"
+
+            rd = 18 * sector
+            rec_len = override_rec_len if override_rec_len is not None else (33 + len(entry_name) + (1 if len(entry_name) % 2 == 0 else 0))
+            buf[rd] = rec_len
+            struct.pack_into("<I", buf, rd + 2, entry_lba)
+            struct.pack_into("<I", buf, rd + 10, entry_size)
+            buf[rd + 25] = entry_flags
+            buf[rd + 32] = override_name_len if override_name_len is not None else len(entry_name)
+            buf[rd + 33 : rd + 33 + len(entry_name)] = entry_name
+
+            if entry_flags == 0 and entry_lba * sector + len(file_bytes) <= len(buf):
+                buf[entry_lba * sector : entry_lba * sector + len(file_bytes)] = file_bytes
+            path.write_bytes(bytes(buf))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bad_names = [
+                b"..\\OUTSIDE.TXT;1",
+                b"SUB/../ESC.TXT;1",
+                b"/ETC/PASSWD;1",
+                b"\\\\SERVER\\SHARE;1",
+                b"C:EVIL.TXT;1",
+                b"CON;1",
+                b"NUL.TXT;1",
+                b"A\x00B.TXT;1",
+            ]
+            for idx, bname in enumerate(bad_names):
+                iso_p = base / f"trav_{idx}.iso"
+                _make_custom_iso(iso_p, bname)
+                out_dir = base / f"out_{idx}"
+                ok, msg = extract_iso_python(iso_p, out_dir)
+                self.assertFalse(ok, f"Should reject name {bname!r}")
+                self.assertIn("rejected", msg.lower())
+                self.assertEqual(list(out_dir.rglob("*")), [])
+                self.assertFalse((base / "OUTSIDE.TXT").exists())
+                with self.assertRaises(ValueError):
+                    build_iso_file_manifest(iso_p)
+
+            # Self-referential directory cycle (subdir LBA == root LBA 18)
+            cyc_iso = base / "cycle.iso"
+            _make_custom_iso(cyc_iso, b"LOOPDIR", entry_lba=18, entry_size=2048, entry_flags=0x02)
+            ok_cyc, msg_cyc = extract_iso_python(cyc_iso, base / "out_cyc")
+            self.assertFalse(ok_cyc)
+            self.assertIn("cycle", msg_cyc.lower())
+            with self.assertRaises(ValueError):
+                build_iso_file_manifest(cyc_iso)
+
+            # Oversized name_len exceeding record length
+            ov_iso = base / "oversized_rec.iso"
+            _make_custom_iso(ov_iso, b"FILE.TXT;1", override_rec_len=44, override_name_len=200)
+            ok_ov, msg_ov = extract_iso_python(ov_iso, base / "out_ov")
+            self.assertFalse(ok_ov)
+            self.assertIn("exceeds record length", msg_ov.lower())
+            with self.assertRaises(ValueError):
+                build_iso_file_manifest(ov_iso)
+
+            # Repeated directory extents (two subdirectories pointing to the same LBA)
+            rep_iso = base / "repeated_dir.iso"
+            sector = 2048
+            rep_buf = bytearray(22 * sector)
+            pvd = 16 * sector
+            rep_buf[pvd] = 1
+            rep_buf[pvd + 1 : pvd + 6] = b"CD001"
+            rep_buf[pvd + 6] = 1
+            struct.pack_into("<I", rep_buf, pvd + 158, 18)
+            struct.pack_into("<I", rep_buf, pvd + 166, sector)
+            rep_buf[17 * sector] = 255
+            rep_buf[17 * sector + 1 : 17 * sector + 6] = b"CD001"
+            off = 18 * sector
+            for dname in (b"DIR_A", b"DIR_B"):
+                rlen = 33 + len(dname) + (len(dname) % 2 == 0)
+                rep_buf[off] = rlen
+                struct.pack_into("<I", rep_buf, off + 2, 19)  # Same LBA 19 twice!
+                struct.pack_into("<I", rep_buf, off + 10, sector)
+                rep_buf[off + 25] = 0x02
+                rep_buf[off + 32] = len(dname)
+                rep_buf[off + 33 : off + 33 + len(dname)] = dname
+                off += rlen
+            rep_iso.write_bytes(bytes(rep_buf))
+            ok_rep, msg_rep = extract_iso_python(rep_iso, base / "out_rep")
+            self.assertFalse(ok_rep)
+            self.assertIn("cycle", msg_rep.lower())
+            with self.assertRaises(ValueError):
+                build_iso_file_manifest(rep_iso)
+
+            # Out-of-bounds / truncated file extent fails closed and leaves no output file
+            oob_iso = base / "oob.iso"
+            _make_custom_iso(oob_iso, b"TRUNC.BIN;1", entry_lba=21, entry_size=8192, total_sectors=22)
+            ok_oob, msg_oob = extract_iso_python(oob_iso, base / "out_oob")
+            self.assertFalse(ok_oob)
+            self.assertIn("out-of-bounds", msg_oob.lower())
+            self.assertFalse((base / "out_oob" / "TRUNC.BIN").exists())
+            with self.assertRaises(ValueError):
+                build_iso_file_manifest(oob_iso)
+
+            # Verify ImageWriter._extract_iso_to_mount surfaces RuntimeError cleanly when fallback rejects ISO
+            writer = ImageWriter(BootloaderInstaller(ROOT))
+            with mock.patch("shutil.which", return_value=None):
+                with self.assertRaises(RuntimeError):
+                    writer._extract_iso_to_mount(
+                        base / "trav_0.iso",
+                        base / "out_writer",
+                        lambda _: None,
+                        lambda _: None,
+                        threading.Event(),
+                    )
+
+    def test_sb12_windows_macos_handle_validation(self) -> None:
+        from types import SimpleNamespace
+
+        # 1. Windows handle validation fails closed on unknown identity, mismatched disk number, or size change
+        win_dev = UsbDevice(r"\\.\PhysicalDrive2", "WinUSB", 8 * 1024**3)
+        fake_k32 = mock.MagicMock()
+        fake_k32.CreateFileW.return_value = 999
+        with (
+            mock.patch("sys.platform", "win32"),
+            mock.patch("imaging.safety._win32_volume_disk_numbers", return_value=[0]),
+            mock.patch("imaging.safety._powershell_windows_system_disks", return_value=[0]),
+            mock.patch("imaging.device._dismount_disk"),
+            mock.patch("imaging.device._k32", return_value=fake_k32),
+            mock.patch("imaging.device._close_handle") as mock_win_close,
+        ):
+            # Case A: Cannot prove device number -> fails closed and closes handle
+            with mock.patch("imaging.device._win32_query_handle_device_number", return_value=None):
+                with self.assertRaises(DeviceError):
+                    WindowsDeviceBackend(win_dev).open()
+                mock_win_close.assert_called_with(999)
+
+            # Case B: Opened handle resolves to PhysicalDrive3 instead of PhysicalDrive2
+            with mock.patch("imaging.device._win32_query_handle_device_number", return_value=3):
+                with self.assertRaises(DeviceError):
+                    WindowsDeviceBackend(win_dev).open()
+
+            # Case C: Opened handle length changed between guard and open
+            with (
+                mock.patch("imaging.device._win32_query_handle_device_number", return_value=2),
+                mock.patch("imaging.device._win32_query_handle_length", return_value=4 * 1024**3),
+            ):
+                with self.assertRaises(DeviceError):
+                    WindowsDeviceBackend(win_dev).open()
+
+            # Case D: Matching handle identity & size succeeds
+            with (
+                mock.patch("imaging.device._win32_query_handle_device_number", return_value=2),
+                mock.patch("imaging.device._win32_query_handle_length", return_value=8 * 1024**3),
+            ):
+                wb = WindowsDeviceBackend(win_dev)
+                wb.open()
+                self.assertEqual(wb.capacity_bytes, 8 * 1024**3)
+                wb.close()
+
+        # 2. macOS handle validation checks st_rdev, size, and WholeDisk after unmount
+        mac_dev = UsbDevice("/dev/disk2", "MacUSB", 8 * 1024**3)
+        st_disk2 = SimpleNamespace(st_mode=0o020660, st_rdev=makedev(14, 2), st_size=0)
+        st_disk3 = SimpleNamespace(st_mode=0o020660, st_rdev=makedev(14, 3), st_size=0)
+        plist_root = {"WholeDisk": True, "ParentWholeDisk": "disk0"}
+        plist_usb = {"WholeDisk": True, "ParentWholeDisk": "disk2", "TotalSize": 8 * 1024**3}
+
+        def _fake_plist(target: str):
+            if target == "/dev/disk2":
+                return plist_usb
+            if target == "/":
+                return plist_root
+            return None
+
+        with (
+            mock.patch("sys.platform", "darwin"),
+            mock.patch("imaging.safety._diskutil_info_plist", side_effect=_fake_plist),
+            mock.patch("imaging.device._diskutil_info_plist", side_effect=_fake_plist),
+            mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["diskutil"], 0, "", "")),
+            mock.patch("os.open", return_value=55),
+            mock.patch("os.close") as mock_mac_close,
+            mock.patch("os.stat", return_value=st_disk2),
+        ):
+            # Case A: opened fd rdev changed -> fail closed + close fd
+            with (
+                mock.patch("os.fstat", return_value=st_disk3),
+                mock.patch("imaging.device._query_darwin_fd_size_bytes", return_value=8 * 1024**3),
+            ):
+                with self.assertRaises(DeviceError):
+                    DarwinDeviceBackend(mac_dev).open()
+                mock_mac_close.assert_called_with(55)
+
+            # Case B: size mismatch -> fail closed
+            with (
+                mock.patch("os.fstat", return_value=st_disk2),
+                mock.patch("imaging.device._query_darwin_fd_size_bytes", return_value=4 * 1024**3),
+            ):
+                with self.assertRaises(DeviceError):
+                    DarwinDeviceBackend(mac_dev).open()
+
+            # Case C: exact match succeeds
+            with (
+                mock.patch("os.fstat", return_value=st_disk2),
+                mock.patch("imaging.device._query_darwin_fd_size_bytes", return_value=8 * 1024**3),
+            ):
+                db = DarwinDeviceBackend(mac_dev)
+                db.open()
+                self.assertEqual(db.capacity_bytes, 8 * 1024**3)
+                db.close()
+
+    def test_sb13_gui_close_no_terminate(self) -> None:
+        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        runtime_ctx = None
+        if sys.platform != "win32" and not os.environ.get("XDG_RUNTIME_DIR"):
+            runtime_ctx = tempfile.TemporaryDirectory(prefix="sb_xdg_close_")
+            os.chmod(runtime_ctx.name, 0o700)
+            os.environ["XDG_RUNTIME_DIR"] = runtime_ctx.name
+        try:
+            from PyQt6.QtGui import QCloseEvent
+            from PyQt6.QtWidgets import QApplication
+            from gui.main_window import MainWindow
+
+            app = QApplication.instance() or QApplication([sys.argv[0]])
+            global _TEST_QT_APP
+            _TEST_QT_APP = app
+
+            w = MainWindow(ROOT, auto_scan=False)
+            fake_thread = mock.MagicMock()
+            fake_thread.isRunning.return_value = True
+            w._write_thread = fake_thread
+
+            ev = QCloseEvent()
+            w.closeEvent(ev)
+            self.assertFalse(ev.isAccepted(), "Window close must wait while disk write worker is active")
+            self.assertTrue(w._pending_close)
+            self.assertTrue(w._cancel.is_set())
+            self.assertFalse(w.close_button.isEnabled())
+            fake_thread.terminate.assert_not_called()
+
+            # Once worker finishes cooperatively, pending close completes cleanly without terminate()
+            fake_thread.isRunning.return_value = False
+            w._on_worker_finished()
+            app.processEvents()
+            fake_thread.terminate.assert_not_called()
+            self.assertTrue(w._closing)
+            w.deleteLater()
+            app.processEvents()
+        finally:
+            if runtime_ctx is not None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+                runtime_ctx.cleanup()
+
+    def test_sb15_sb16_preview_server_hardening(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node runtime unavailable")
+
+        script = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  isLoopbackHost,
+  validateBindConfiguration,
+  parseX11LockPid,
+  cleanupStaleXLock,
+  allocateDisplay,
+  isAuthorizedRequest,
+} from "./server.mjs";
+
+// SB-15: Loopback default & explicit opt-in + auth for external binds
+assert.equal(isLoopbackHost("127.0.0.1"), true);
+assert.equal(isLoopbackHost("localhost"), true);
+assert.equal(isLoopbackHost("::1"), true);
+assert.equal(isLoopbackHost("0.0.0.0"), false);
+
+const defCfg = validateBindConfiguration({ host: "127.0.0.1", allowExternal: false, authToken: "", vncPassword: "" });
+assert.equal(defCfg.host, "127.0.0.1");
+assert.equal(defCfg.isLoopback, true);
+
+assert.throws(() => validateBindConfiguration({ host: "0.0.0.0", allowExternal: false }), /Refusing/);
+assert.throws(
+  () => validateBindConfiguration({ host: "0.0.0.0", allowExternal: true, authToken: "short" }),
+  /without strong authentication/
+);
+const extCfg = validateBindConfiguration({
+  host: "0.0.0.0",
+  allowExternal: true,
+  authToken: "super-strong-secret-token",
+});
+assert.equal(extCfg.isLoopback, false);
+assert.equal(isAuthorizedRequest({ headers: {}, url: "/" }, "super-strong-secret-token"), false);
+assert.equal(
+  isAuthorizedRequest({ headers: { authorization: "Bearer wrong" }, url: "/" }, "super-strong-secret-token"),
+  false
+);
+assert.equal(
+  isAuthorizedRequest(
+    { headers: { authorization: "Bearer super-strong-secret-token" }, url: "/" },
+    "super-strong-secret-token"
+  ),
+  true
+);
+
+// SB-16: Safe PID-checked lock cleanup & dynamic display allocation
+assert.equal(parseX11LockPid("      4242\n"), 4242);
+assert.equal(parseX11LockPid("not-a-pid\n"), null);
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sb_x11_test_"));
+try {
+  fs.mkdirSync(path.join(tmpRoot, ".X11-unix"));
+  // Live lock on :99 must NEVER be removed
+  fs.writeFileSync(path.join(tmpRoot, ".X99-lock"), "      9999\n");
+  fs.writeFileSync(path.join(tmpRoot, ".X11-unix", "X99"), "");
+  const liveRes = cleanupStaleXLock(99, { tmpDir: tmpRoot, isAliveFn: (pid) => pid === 9999 });
+  assert.equal(liveRes.cleaned, false);
+  assert.equal(liveRes.inUse, true);
+  assert.equal(fs.existsSync(path.join(tmpRoot, ".X99-lock")), true);
+  assert.equal(fs.existsSync(path.join(tmpRoot, ".X11-unix", "X99")), true);
+
+  // Concurrent allocation must skip :99 and choose :100
+  const chosen = allocateDisplay({ start: 99, end: 105, tmpDir: tmpRoot, isAliveFn: (pid) => pid === 9999 });
+  assert.equal(chosen, ":100");
+
+  // Dead PID lock on :101 MUST be cleaned safely
+  fs.writeFileSync(path.join(tmpRoot, ".X101-lock"), "     54321\n");
+  fs.writeFileSync(path.join(tmpRoot, ".X11-unix", "X101"), "");
+  const deadRes = cleanupStaleXLock(101, { tmpDir: tmpRoot, isAliveFn: () => false });
+  assert.equal(deadRes.cleaned, true);
+  assert.equal(deadRes.inUse, false);
+  assert.equal(fs.existsSync(path.join(tmpRoot, ".X101-lock")), false);
+
+  // Malformed lock on :102 MUST be cleaned safely
+  fs.writeFileSync(path.join(tmpRoot, ".X102-lock"), "corrupt-lock");
+  const badRes = cleanupStaleXLock(102, { tmpDir: tmpRoot, isAliveFn: () => true });
+  assert.equal(badRes.cleaned, true);
+  assert.equal(badRes.reason, "malformed-lock");
+} finally {
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+}
+console.log("server_hardening_ok");
+"""
+        proc = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"node hardening check failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("server_hardening_ok", proc.stdout)
+
+    def test_sb17_packaging_hook_and_workflows(self) -> None:
+        hook_txt = (ROOT / "packaging" / "hooks" / "hook-usb.py").read_text(encoding="utf-8")
+        self.assertIn("usb.devices", hook_txt)
+        self.assertIn("excludedimports", hook_txt)
+        self.assertIn("usb.core", hook_txt)
+
+        for wf_name in ("ci.yml", "release.yml"):
+            wf_txt = (ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+            self.assertIn("--additional-hooks-dir packaging/hooks", wf_txt)
+            self.assertIn("--exclude-module usb.core", wf_txt)
+            self.assertIn("hook-usb\\.py", wf_txt)
+            self.assertIn("--smoke-test", wf_txt)
+
+        # Verify local --smoke-test execution succeeds cleanly using src/usb/devices.py
+        smoke = subprocess.run(
+            [sys.executable, str(ROOT / "main.py"), "--smoke-test"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(smoke.returncode, 0, smoke.stderr)
+        self.assertIn("SmartBoot smoke test OK", smoke.stdout)
+
+    def test_rich_usb_metadata_and_confirmation_token(self) -> None:
+        from usb.devices import _linux_devices, _windows_devices
+
+        # Linux lsblk metadata parsing
+        linux_json = json.dumps(
+            {
+                "blockdevices": [
+                    {
+                        "name": "sdb",
+                        "path": "/dev/sdb",
+                        "size": 16 * 1024**3,
+                        "type": "disk",
+                        "tran": "usb",
+                        "rm": True,
+                        "model": "Ultra USB 3.0",
+                        "vendor": "SanDisk",
+                        "serial": "4C5300012345",
+                    }
+                ]
+            }
+        )
+        with (
+            mock.patch("usb.devices._run", return_value=linux_json),
+            mock.patch("imaging.safety.is_system_disk", return_value=False),
+        ):
+            devs = _linux_devices()
+        self.assertEqual(len(devs), 1)
+        d = devs[0]
+        self.assertEqual(d.vendor, "SanDisk")
+        self.assertEqual(d.model, "Ultra USB 3.0")
+        self.assertEqual(d.serial, "4C5300012345")
+        self.assertEqual(d.bus_type, "usb")
+        self.assertTrue(d.removable)
+        self.assertEqual(d.confirmation_token(), "sdb")
+        self.assertIn("4C5300012345", d.detail_summary())
+
+        # Windows Win32_DiskDrive metadata parsing
+        win_json = json.dumps(
+            [
+                {
+                    "DeviceID": r"\\.\PhysicalDrive2",
+                    "Model": "Kingston DataTraveler",
+                    "Manufacturer": "(Standard disk drives)",
+                    "SerialNumber": "WIN-SER-999",
+                    "InterfaceType": "USB",
+                    "MediaType": "External hard disk media",
+                    "Size": 64 * 1024**3,
+                }
+            ]
+        )
+        with (
+            mock.patch("usb.devices._run", return_value=win_json),
+            mock.patch("imaging.safety.is_system_disk", return_value=False),
+        ):
+            wdevs = _windows_devices(include_usb_hdd=True)
+        self.assertEqual(len(wdevs), 1)
+        wd = wdevs[0]
+        self.assertEqual(wd.serial, "WIN-SER-999")
+        self.assertEqual(wd.bus_type, "USB")
+        self.assertFalse(wd.removable)
+        self.assertEqual(wd.confirmation_token(), "PhysicalDrive2")
+        self.assertIn("Fixed / USB HDD", wd.detail_summary())
+
+    def test_destructive_write_confirm_dialog(self) -> None:
+        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        runtime_ctx = None
+        if sys.platform != "win32" and not os.environ.get("XDG_RUNTIME_DIR"):
+            runtime_ctx = tempfile.TemporaryDirectory(prefix="sb_xdg_confirm_")
+            os.chmod(runtime_ctx.name, 0o700)
+            os.environ["XDG_RUNTIME_DIR"] = runtime_ctx.name
+        try:
+            from PyQt6.QtWidgets import QApplication
+            from gui.dialogs import DestructiveWriteConfirmDialog
+
+            app = QApplication.instance() or QApplication([sys.argv[0]])
+            global _TEST_QT_APP
+            _TEST_QT_APP = app
+
+            dev = UsbDevice(
+                "/dev/sdb",
+                "Ultra USB",
+                32 * 1024**3,
+                model="Ultra USB",
+                vendor="SanDisk",
+                serial="SER-42",
+                bus_type="usb",
+                removable=False,
+            )
+            dlg = DestructiveWriteConfirmDialog(
+                dev,
+                source_summary="ubuntu.iso",
+                scheme="gpt",
+                target_system="UEFI (non CSM)",
+                filesystem="FAT32",
+                volume_label="UBUNTU",
+                write_mode="iso",
+                verify_after_write=True,
+                bad_block_desc="1 pass(es), Read-only (Safe)",
+            )
+            self.assertFalse(dlg.ok_button.isEnabled())
+            dlg.confirm_edit.setText("sda")
+            self.assertFalse(dlg.ok_button.isEnabled())
+            dlg.confirm_edit.setText("sdb")
+            self.assertTrue(dlg.ok_button.isEnabled())
+            dlg.confirm_edit.setText("sdX")
+            self.assertFalse(dlg.ok_button.isEnabled())
+            dlg.deleteLater()
+            app.processEvents()
+        finally:
+            if runtime_ctx is not None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+                runtime_ctx.cleanup()
+
+    def test_compressed_dd_post_write_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            raw_payload = bytes((i * 37) % 256 for i in range(64 * 1024))
+            target = tmp_dir / "target.img"
+            target.write_bytes(b"\x00" * len(raw_payload))
+            dev = UsbDevice(str(target), "Verify USB", len(raw_payload))
+            writer = ImageWriter(BootloaderInstaller(ROOT))
+
+            for ext, data in (
+                (".img.gz", gzip.compress(raw_payload)),
+                (".img.bz2", bz2.compress(raw_payload)),
+                (".img.xz", lzma.compress(raw_payload)),
+            ):
+                img = tmp_dir / f"ok{ext}"
+                img.write_bytes(data)
+                logs: list[str] = []
+                writer._write_raw_dd(
+                    WriteRequest(image=img, device=dev, scheme="mbr", verify_after_write=True),
+                    len(raw_payload),
+                    lambda _: None,
+                    logs.append,
+                    threading.Event(),
+                )
+                self.assertEqual(target.read_bytes(), raw_payload)
+                self.assertTrue(any("Compressed DD read-back verification passed" in ln for ln in logs))
+
+            # Simulate silent target corruption during read-back -> MUST fail verification
+            from imaging.device import open_device
+
+            gz_img = tmp_dir / "corrupt_check.img.gz"
+            gz_img.write_bytes(gzip.compress(raw_payload))
+            orig_open = open_device
+
+            class _CorruptingReadBackend:
+                def __init__(self, inner):
+                    self._inner = inner
+                    self.capacity_bytes = inner.capacity_bytes
+
+                def seek(self, off: int) -> None:
+                    self._inner.seek(off)
+
+                def write(self, data: bytes) -> None:
+                    self._inner.write(data)
+
+                def flush(self) -> None:
+                    self._inner.flush()
+
+                def read(self, n: int) -> bytes:
+                    chunk = bytearray(self._inner.read(n))
+                    if chunk:
+                        chunk[0] ^= 0xFF
+                    return bytes(chunk)
+
+                def close(self) -> None:
+                    self._inner.close()
+
+            with mock.patch("imaging.writer.open_device", side_effect=lambda d, **kw: _CorruptingReadBackend(orig_open(d, **kw))):
+                with self.assertRaises(ValueError, msg="Corrupted read-back must raise ValueError"):
+                    writer._write_raw_dd(
+                        WriteRequest(image=gz_img, device=dev, scheme="mbr", verify_after_write=True),
+                        len(raw_payload),
+                        lambda _: None,
+                        lambda _: None,
+                        threading.Event(),
+                    )
+
+    def test_os_aware_capability_gating_and_tooltips(self) -> None:
+        from imaging.formatter import check_filesystem_support
+
+        # Windows: ReFS/NTFS allowed, ext4 blocked
+        self.assertTrue(check_filesystem_support("NTFS", platform_override="win32")[0])
+        self.assertTrue(check_filesystem_support("ReFS", platform_override="win32")[0])
+        ok_ext4, reason_ext4 = check_filesystem_support("ext4", platform_override="win32")
+        self.assertFalse(ok_ext4)
+        self.assertIn("Windows", reason_ext4)
+
+        # Linux: ReFS blocked; missing mkfs.ntfs disables NTFS cleanly
+        ok_refs, reason_refs = check_filesystem_support("ReFS", platform_override="linux")
+        self.assertFalse(ok_refs)
+        self.assertIn("ReFS", reason_refs)
+        with mock.patch("shutil.which", side_effect=lambda name: f"/sbin/{name}" if name == "mkfs.vfat" else None):
+            self.assertTrue(check_filesystem_support("FAT32", platform_override="linux")[0])
+            ok_ntfs, reason_ntfs = check_filesystem_support("NTFS", platform_override="linux")
+            self.assertFalse(ok_ntfs)
+            self.assertIn("ntfs-3g", reason_ntfs)
+
+        # GUI combo gating disables unsupported options & sets tooltips
+        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        runtime_ctx = None
+        if sys.platform != "win32" and not os.environ.get("XDG_RUNTIME_DIR"):
+            runtime_ctx = tempfile.TemporaryDirectory(prefix="sb_xdg_caps_")
+            os.chmod(runtime_ctx.name, 0o700)
+            os.environ["XDG_RUNTIME_DIR"] = runtime_ctx.name
+        try:
+            from PyQt6.QtCore import Qt
+            from PyQt6.QtGui import QStandardItemModel
+            from PyQt6.QtWidgets import QApplication
+            from gui.main_window import MainWindow
+
+            app = QApplication.instance() or QApplication([sys.argv[0]])
+            global _TEST_QT_APP
+            _TEST_QT_APP = app
+
+            w = MainWindow(ROOT, auto_scan=False)
+            refs_idx = w.fs_combo.findData("ReFS")
+            w.fs_combo.setCurrentIndex(refs_idx)
+            w._refresh_os_capabilities(platform_override="linux")
+            model = w.fs_combo.model()
+            self.assertIsInstance(model, QStandardItemModel)
+            refs_item = model.item(refs_idx)
+            self.assertFalse(bool(refs_item.flags() & Qt.ItemFlag.ItemIsEnabled))
+            self.assertIn("Windows", refs_item.toolTip())
+            self.assertNotEqual(w.fs_combo.currentData(), "ReFS")
+            w.deleteLater()
+            app.processEvents()
+        finally:
+            if runtime_ctx is not None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+                runtime_ctx.cleanup()
+
+    def test_uefi_ntfs_provenance_cli_and_report(self) -> None:
+        from res.uefi.build_uefi_ntfs import verify_uefi_ntfs_upstream, write_provenance
+
+        installer = BootloaderInstaller(ROOT)
+        rep = installer.verify_provenance_report()
+        self.assertIn("uefi_ntfs", rep)
+        self.assertFalse(rep["uefi_ntfs"]["supported"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            up_dir = Path(tmp) / "upstream"
+            fake_img = Path(tmp) / "uefi-ntfs.img"
+            # Valid-sized non-stub payload passes provenance generation & verification
+            fake_img.write_bytes(b"\x55\xAA" + (b"\x42" * (300 * 1024)))
+            prov = write_provenance(
+                fake_img,
+                upstream_dir=up_dir,
+                source_url="https://github.com/pbatard/rufus/raw/master/res/uefi/uefi-ntfs.img",
+                version="test-1.0",
+                license_name="GPL-2.0-or-later",
+            )
+            self.assertTrue(prov.is_file())
+            ok, msg = verify_uefi_ntfs_upstream(up_dir)
+            self.assertTrue(ok, msg)
+
+            # Missing license metadata must fail verification
+            manifest = json.loads(prov.read_text(encoding="utf-8"))
+            manifest["license"] = ""
+            manifest["files"]["uefi-ntfs.img"]["license"] = ""
+            prov.write_text(json.dumps(manifest), encoding="utf-8")
+            ok_bad_meta, _ = verify_uefi_ntfs_upstream(up_dir)
+            self.assertFalse(ok_bad_meta)
+
+            # Tampered image fails SHA-256 verification
+            (up_dir / "uefi-ntfs.img").write_bytes(b"\x99" * (300 * 1024))
+            ok_tamper, _ = verify_uefi_ntfs_upstream(up_dir)
+            self.assertFalse(ok_tamper)
+
+            # Stub marker rejected by write_provenance
+            stub = Path(tmp) / "stub.img"
+            stub.write_bytes(b"SmartBoot UEFI:NTFS" + (b"\x00" * (300 * 1024)))
+            with self.assertRaises(ValueError):
+                write_provenance(
+                    stub,
+                    upstream_dir=up_dir,
+                    source_url="https://example.com/uefi-ntfs.img",
+                    version="0.0",
+                    license_name="MIT",
+                )
+
+    def test_qemu_boot_check_script(self) -> None:
+        script = ROOT / "scripts" / "qemu_boot_check.py"
+        self.assertTrue(script.is_file())
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "test.iso"
+            _make_minimal_iso(iso)
+            proc = subprocess.run(
+                [sys.executable, str(script), "--image", str(iso), "--mode", "both", "--dry-run"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("[BIOS]", proc.stdout)
+            self.assertIn("[UEFI]", proc.stdout)
+            self.assertIn("-snapshot", proc.stdout)
+            self.assertIn("readonly=on", proc.stdout)
+            self.assertIn("if=pflash", proc.stdout)
+
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import qemu_boot_check as qbc
+
+            ok_pass, _ = qbc.classify_boot_output("GNU GRUB version 2.06")
+            self.assertTrue(ok_pass)
+            ok_fail, _ = qbc.classify_boot_output("No bootable device.")
+            self.assertFalse(ok_fail)
+        finally:
+            sys.path.pop(0)
 
 
 if __name__ == "__main__":

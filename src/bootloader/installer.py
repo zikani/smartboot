@@ -2,18 +2,47 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import struct
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
 from imaging.iso import ImageInfo
-from resources import load_bytes_resource, load_text_resource
+from resources import load_bytes_resource
 from usb.devices import UsbDevice
+
+# Minimum sizes to reject tiny demo/stub binaries that cannot be real bootloaders
+_MIN_REAL_FREEDOS_KERNEL_BYTES = 16 * 1024
+_MIN_REAL_FREEDOS_COMMAND_BYTES = 16 * 1024
+_MIN_REAL_SYSLINUX_LOADER_BYTES = 8 * 1024
+_MIN_REAL_SYSLINUX_MENU_BYTES = 4 * 1024
+_MIN_REAL_UEFI_SHELL_BYTES = 32 * 1024
+_MIN_REAL_GRLDR_BYTES = 32 * 1024
+_MIN_REAL_FREELDR_BYTES = 16 * 1024
+_MIN_REAL_UEFI_NTFS_IMG_BYTES = 256 * 1024
+
+_STUB_MARKERS = (
+    b"SmartBoot FreeDOS",
+    b"SmartBoot Syslinux",
+    b"SMARTBOOT_SYSLINUX_MENU_C32",
+    b"SMARTBOOT_GRUB2",
+    b"GRUB4DOS SMARTBOOT STAGE",
+    b"REACTOS_FREELDR_SMARTBOOT",
+    b"SmartBoot UEFI:NTFS",
+    b"SmartBoot UEFI Interactive Shell",
+)
+
+
+class BootloaderInstallError(RuntimeError):
+    """Raised when a requested bootloader cannot be genuinely installed or verified."""
 
 
 @dataclass(frozen=True)
@@ -50,6 +79,68 @@ def validate_pe_efi_binary(path: Path) -> bool:
     return entry_rva > 0 or pe_off == 0x80
 
 
+def _is_stub_payload(data: bytes, min_size: int = 1) -> bool:
+    if len(data) < min_size:
+        return True
+    return any(marker in data for marker in _STUB_MARKERS)
+
+
+def _verify_provenance_digest(
+    path: Path,
+    provenance_file: Path,
+    *,
+    require_metadata: bool = False,
+) -> bool:
+    """If a provenance.json manifest exists alongside upstream binaries, enforce pinned SHA-256 verification."""
+    if not provenance_file.is_file():
+        return False if require_metadata else True
+    try:
+        manifest = json.loads(provenance_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    entry = (manifest.get("files") or {}).get(path.name)
+    if not isinstance(entry, dict):
+        return False
+    expected = str(entry.get("sha256") or "").strip().lower()
+    if len(expected) != 64:
+        return False
+    if require_metadata:
+        source_url = str(entry.get("source_url") or manifest.get("source_url") or "").strip()
+        license_name = str(entry.get("license") or manifest.get("license") or "").strip()
+        if not source_url.startswith(("https://", "http://")) or not license_name:
+            return False
+    actual = hashlib.sha256(path.read_bytes()).hexdigest().lower()
+    return actual == expected
+
+
+def _find_verified_upstream_file(
+    candidate_dirs: list[Path],
+    names: tuple[str, ...],
+    *,
+    min_size: int,
+    app_root: Path,
+    provenance_rel: str,
+) -> Path | None:
+    prov = app_root / "res" / provenance_rel
+    for base in candidate_dirs:
+        if not base.is_dir():
+            continue
+        for cand_name in names:
+            p = base / cand_name
+            if not p.is_file():
+                continue
+            try:
+                raw = p.read_bytes()
+            except OSError:
+                continue
+            if _is_stub_payload(raw, min_size=min_size):
+                continue
+            if base == prov.parent and not _verify_provenance_digest(p, prov):
+                continue
+            return p
+    return None
+
+
 def build_mbr_boot_code(bios_drive_id: int = 0x80) -> bytes:
     """Build full 440-byte relocating x86 MBR with active partition scan & INT 13h AH=42h LBA DAP read."""
     drive = max(0x80, min(0xFF, bios_drive_id))
@@ -82,7 +173,7 @@ def build_mbr_boot_code(bios_drive_id: int = 0x80) -> bytes:
             0x66, 0xFF, 0x74, 0x08,        # push dword [si+8]
             0x68, 0x00, 0x00,              # push word 0x0000
             0x68, 0x00, 0x7C,              # push word 0x7C00
-            0x68, 0x01, 0x00,              # push word 1
+            0x68, 0x01, 0x00,              # push word 0x0001
             0x68, 0x10, 0x00,              # push word 0x0010
             0x89, 0xE6,                    # mov si, sp
             0xB4, 0x42,                    # mov ah, 0x42 (INT 13h Extended Read LBA)
@@ -103,6 +194,95 @@ class BootloaderInstaller:
         self.app_root = app_root
         self.res = app_root / "res"
 
+    def has_verified_uefi_ntfs(self) -> bool:
+        """Return True only when a verified upstream UEFI:NTFS image/driver payload is available."""
+        up_img = self.res / "uefi" / "upstream" / "uefi-ntfs.img"
+        prov = self.res / "uefi" / "upstream" / "provenance.json"
+        if not up_img.is_file() or not prov.is_file():
+            return False
+        try:
+            raw = up_img.read_bytes()
+        except OSError:
+            return False
+        if _is_stub_payload(raw, min_size=_MIN_REAL_UEFI_NTFS_IMG_BYTES):
+            return False
+        return _verify_provenance_digest(up_img, prov, require_metadata=True)
+
+    def verify_provenance_report(self) -> dict[str, dict[str, object]]:
+        """Return structured support & provenance report across all bootloader modes and UEFI:NTFS."""
+        modes = ("freedos", "msdos", "syslinux", "syslinux4", "grub2", "grub4dos", "reactos", "uefi_shell")
+        report: dict[str, dict[str, object]] = {}
+        for mode in modes:
+            ok, reason = self.check_boot_mode_support(mode)
+            report[mode] = {"supported": ok, "reason": reason}
+
+        up_img = self.res / "uefi" / "upstream" / "uefi-ntfs.img"
+        prov = self.res / "uefi" / "upstream" / "provenance.json"
+        uefi_ok = self.has_verified_uefi_ntfs()
+        uefi_sha = ""
+        uefi_reason = ""
+        if uefi_ok:
+            uefi_sha = hashlib.sha256(up_img.read_bytes()).hexdigest()
+        elif not up_img.is_file():
+            uefi_reason = f"Missing upstream image: {up_img}"
+        elif not prov.is_file():
+            uefi_reason = f"Missing provenance manifest: {prov}"
+        else:
+            uefi_reason = "Upstream UEFI:NTFS image failed stub, size, SHA-256, or provenance metadata checks."
+        report["uefi_ntfs"] = {
+            "supported": uefi_ok,
+            "sha256": uefi_sha,
+            "reason": uefi_reason,
+        }
+        return report
+
+    def check_boot_mode_support(self, boot_selection: str) -> tuple[bool, str]:
+        """Determine whether `boot_selection` has genuine required tools/binaries on this host."""
+        if boot_selection in ("iso", "non_bootable"):
+            return True, ""
+
+        if boot_selection == "freedos":
+            k, c = self._find_freedos_binaries()
+            if k and c:
+                return True, ""
+            return False, "Requires genuine upstream FreeDOS KERNEL.SYS and COMMAND.COM (host /usr/share/freedos or SMARTBOOT_FREEDOS_DIR)."
+
+        if boot_selection == "msdos":
+            io_sys, msdos_sys, cmd = self._find_msdos_binaries()
+            if io_sys and msdos_sys and cmd:
+                return True, ""
+            return False, "Requires user-supplied genuine MS-DOS IO.SYS, MSDOS.SYS, and COMMAND.COM (SMARTBOOT_MSDOS_DIR)."
+
+        if boot_selection in ("syslinux", "syslinux4"):
+            tool = shutil.which("syslinux")
+            mod_dir = self._find_syslinux_bios_dir()
+            if tool and mod_dir:
+                return True, ""
+            return False, "Requires host 'syslinux' installer and genuine Syslinux BIOS modules (e.g. /usr/lib/syslinux/modules/bios)."
+
+        if boot_selection == "grub2":
+            tool = shutil.which("grub-install") or shutil.which("grub2-install")
+            if tool:
+                return True, ""
+            return False, "Requires host 'grub-install' / 'grub2-install' binary."
+
+        if boot_selection == "grub4dos":
+            if self._find_grub4dos_binary() is not None:
+                return True, ""
+            return False, "Requires genuine upstream GRUB4DOS 'grldr' binary (SMARTBOOT_GRUB4DOS_DIR)."
+
+        if boot_selection == "reactos":
+            if self._find_reactos_binary() is not None:
+                return True, ""
+            return False, "Requires genuine upstream ReactOS 'freeldr.sys' binary (SMARTBOOT_REACTOS_DIR)."
+
+        if boot_selection == "uefi_shell":
+            if self._find_uefi_shell_binaries() is not None:
+                return True, ""
+            return False, "Requires genuine upstream EDK2 UEFI Shell EFI binary (e.g. ovmf/edk2-shell or SMARTBOOT_UEFI_SHELL_DIR)."
+
+        return False, f"Unknown boot selection: {boot_selection}"
+
     def plan(self, info: ImageInfo, scheme: str) -> BootloaderPlan:
         chosen = _choose_scheme(info, scheme)
         names: list[str] = []
@@ -110,24 +290,17 @@ class BootloaderInstaller:
             names.append("mbr")
         if chosen in {"gpt", "hybrid"}:
             names.append("uefi")
-        if info.kind.value == "iso9660" and not info.looks_like_windows:
-            names.append("syslinux")
         resources = tuple(self.res / name for name in names)
         label = ", ".join(names) if names else "none"
         return BootloaderPlan(
             scheme=chosen,
             resources=resources,
-            summary=f"Automatic bootloader: {chosen}. Resource folders: {label}.",
+            summary=f"Raw image bootloader plan: {chosen} (layout folders: {label}).",
         )
 
     def apply(self, plan: BootloaderPlan, device: UsbDevice, log: Callable[[str], None]) -> None:
         log(plan.summary)
-        for resource in plan.resources:
-            if resource.is_dir():
-                log(f"Bootloader source ready: {resource.name}")
-            else:
-                log(f"Bootloader bundle fallback active for: {resource.name}")
-        log(f"Bootloader for {device.device_id} comes from the written image.")
+        log(f"Raw DD image on {device.device_id} uses the bootloader embedded in the source image.")
 
     def install(
         self,
@@ -138,6 +311,7 @@ class BootloaderInstaller:
         use_smartboot_mbr: bool = True,
         smartboot_mbr_bios_id: str = "0x80",
         log: Optional[Callable[[str], None]] = None,
+        cancel: Optional[threading.Event] = None,
     ) -> None:
         """Install bootloader artifacts on formatted volume and/or MBR across Linux, macOS, and Windows."""
         if boot_selection == "non_bootable":
@@ -150,9 +324,9 @@ class BootloaderInstaller:
         elif boot_selection == "msdos":
             self._install_msdos_files(mount_dir, log)
         elif boot_selection in ("syslinux", "syslinux4"):
-            self._install_syslinux(device, mount_dir, log, legacy=(boot_selection == "syslinux4"))
+            self._install_syslinux(device, mount_dir, log, legacy=(boot_selection == "syslinux4"), cancel=cancel)
         elif boot_selection == "grub2":
-            self._install_grub2(device, mount_dir, scheme, log)
+            self._install_grub2(device, mount_dir, scheme, log, cancel=cancel)
         elif boot_selection == "grub4dos":
             self._install_grub4dos(mount_dir, log)
         elif boot_selection == "reactos":
@@ -183,7 +357,7 @@ class BootloaderInstaller:
         bios_id_str: str,
         log: Optional[Callable[[str], None]],
     ) -> None:
-        from imaging.safety import assert_safe_target_device
+        from imaging.safety import assert_safe_target_device, major_minor
 
         canonical = assert_safe_target_device(device)
         try:
@@ -208,10 +382,16 @@ class BootloaderInstaller:
         if sys.platform == "darwin" and target_path.startswith("/dev/disk"):
             target_path = target_path.replace("/dev/disk", "/dev/rdisk", 1)
         if not os.path.exists(target_path):
-            return
+            raise BootloaderInstallError(f"Cannot write MBR bootstrap: target device {target_path} does not exist.")
         try:
             fd = os.open(target_path, os.O_RDWR | getattr(os, "O_BINARY", 0))
             try:
+                if not canonical.is_backing_file and canonical.major_minor is not None and sys.platform.startswith("linux"):
+                    fd_st = os.fstat(fd)
+                    if major_minor(fd_st.st_rdev) != canonical.major_minor:
+                        raise BootloaderInstallError(
+                            f"Target device identity changed on {target_path} before MBR write."
+                        )
                 os.lseek(fd, 0, os.SEEK_SET)
                 sector0 = bytearray(os.read(fd, 512))
                 if len(sector0) < 512:
@@ -232,8 +412,7 @@ class BootloaderInstaller:
             if log:
                 log(f"Installed 440-byte SmartBoot LBA MBR bootstrap (BIOS ID {bios_id_str}).")
         except OSError as exc:
-            if log:
-                log(f"Skipped MBR bootstrap write ({exc}).")
+            raise BootloaderInstallError(f"Failed writing MBR bootstrap to {target_path}: {exc}") from exc
 
     @staticmethod
     def _write_mbr_windows(
@@ -244,6 +423,7 @@ class BootloaderInstaller:
     ) -> None:
         """Write 440-byte MBR bootstrap on Windows without wiping the partition table."""
         import ctypes
+        from ctypes import wintypes
         from imaging.device import (
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ,
@@ -256,10 +436,10 @@ class BootloaderInstaller:
             _flush_file_buffers,
             _k32,
             _set_file_pointer,
+            _win32_query_handle_device_number,
             _write_file,
         )
         from imaging.safety import assert_safe_target_device
-        from ctypes import wintypes
 
         canonical = assert_safe_target_device(device, platform_override="win32")
         path = canonical.canonical_disk
@@ -273,17 +453,20 @@ class BootloaderInstaller:
             None,
         )
         if handle in (None, INVALID_HANDLE_VALUE):
-            if log:
-                log(f"Skipped Windows MBR bootstrap write (could not open {path}).")
-            return
+            raise BootloaderInstallError(f"Cannot open {path} for Windows MBR bootstrap write.")
         try:
+            if canonical.disk_number is not None:
+                actual_num = _win32_query_handle_device_number(int(handle))
+                if actual_num is None or actual_num != canonical.disk_number:
+                    raise BootloaderInstallError(
+                        f"Windows opened handle device number mismatch on {path}: "
+                        f"expected {canonical.disk_number}, got {actual_num}."
+                    )
             buf = ctypes.create_string_buffer(512)
             read_bytes = wintypes.DWORD(0)
             _set_file_pointer(int(handle), 0)
             if not _k32().ReadFile(int(handle), buf, 512, ctypes.byref(read_bytes), None):
-                if log:
-                    log("Skipped Windows MBR bootstrap write (sector 0 read failed).")
-                return
+                raise BootloaderInstallError(f"Sector 0 read failed on {path} during MBR write.")
             sector0 = bytearray(buf.raw[:512])
             sector0[:440] = code[:440]
             sector0[510:512] = b"\x55\xAA"
@@ -298,53 +481,210 @@ class BootloaderInstaller:
         finally:
             _close_handle(int(handle))
 
-    def _install_freedos(self, mount_dir: Path, log: Optional[Callable[[str], None]]) -> None:
-        copied: list[str] = []
-        # Prefer full host FreeDOS binaries when present, falling back to SmartBoot bundled real-mode binaries
-        for fname in ("KERNEL.SYS", "COMMAND.COM"):
-            host_src = next(
-                (p / c for p in (Path("/usr/share/freedos"),) if p.is_dir() for c in (fname, fname.lower()) if (p / c).is_file()),
-                None,
-            )
-            if host_src is not None:
-                shutil.copy2(host_src, mount_dir / fname)
-                copied.append(fname)
-            else:
-                payload = load_bytes_resource("freedos", fname, b"", self.app_root)
-                if payload:
-                    (mount_dir / fname).write_bytes(payload)
-                    copied.append(fname)
+    # ------------------------------------------------------------------
+    # Genuine upstream binary lookup helpers (no demo stub fallbacks)
+    # ------------------------------------------------------------------
 
-        fdcfg = load_text_resource(
-            "freedos",
-            "FDCONFIG.SYS",
+    def _find_freedos_binaries(self) -> tuple[Path | None, Path | None]:
+        dirs: list[Path] = []
+        env_dir = os.environ.get("SMARTBOOT_FREEDOS_DIR", "").strip()
+        if env_dir:
+            dirs.append(Path(env_dir))
+        dirs.extend([Path("/usr/share/freedos"), self.res / "freedos" / "upstream"])
+        kernel = _find_verified_upstream_file(
+            dirs,
+            ("KERNEL.SYS", "kernel.sys"),
+            min_size=_MIN_REAL_FREEDOS_KERNEL_BYTES,
+            app_root=self.app_root,
+            provenance_rel="freedos/upstream/provenance.json",
+        )
+        command = _find_verified_upstream_file(
+            dirs,
+            ("COMMAND.COM", "command.com"),
+            min_size=_MIN_REAL_FREEDOS_COMMAND_BYTES,
+            app_root=self.app_root,
+            provenance_rel="freedos/upstream/provenance.json",
+        )
+        return kernel, command
+
+    def _find_msdos_binaries(self) -> tuple[Path | None, Path | None, Path | None]:
+        dirs: list[Path] = []
+        env_dir = os.environ.get("SMARTBOOT_MSDOS_DIR", "").strip()
+        if env_dir:
+            dirs.append(Path(env_dir))
+        dirs.append(self.res / "msdos" / "upstream")
+        io_sys = _find_verified_upstream_file(
+            dirs,
+            ("IO.SYS", "io.sys"),
+            min_size=4096,
+            app_root=self.app_root,
+            provenance_rel="msdos/upstream/provenance.json",
+        )
+        msdos_sys = _find_verified_upstream_file(
+            dirs,
+            ("MSDOS.SYS", "msdos.sys"),
+            min_size=16,
+            app_root=self.app_root,
+            provenance_rel="msdos/upstream/provenance.json",
+        )
+        command = _find_verified_upstream_file(
+            dirs,
+            ("COMMAND.COM", "command.com"),
+            min_size=4096,
+            app_root=self.app_root,
+            provenance_rel="msdos/upstream/provenance.json",
+        )
+        return io_sys, msdos_sys, command
+
+    def _find_syslinux_bios_dir(self) -> Path | None:
+        candidates: list[Path] = []
+        env_dir = os.environ.get("SMARTBOOT_SYSLINUX_DIR", "").strip()
+        if env_dir:
+            candidates.append(Path(env_dir))
+        candidates.extend(
+            [
+                self.res / "syslinux" / "upstream",
+                Path("/usr/lib/syslinux/modules/bios"),
+                Path("/usr/share/syslinux"),
+            ]
+        )
+        for d in candidates:
+            if not d.is_dir():
+                continue
+            menu = d / "menu.c32"
+            if menu.is_file():
+                try:
+                    raw = menu.read_bytes()
+                except OSError:
+                    continue
+                if not _is_stub_payload(raw, min_size=_MIN_REAL_SYSLINUX_MENU_BYTES):
+                    return d
+        return None
+
+    def _find_grub4dos_binary(self) -> Path | None:
+        dirs: list[Path] = []
+        env_dir = os.environ.get("SMARTBOOT_GRUB4DOS_DIR", "").strip()
+        if env_dir:
+            dirs.append(Path(env_dir))
+        dirs.append(self.res / "grub" / "upstream")
+        return _find_verified_upstream_file(
+            dirs,
+            ("grldr", "GRLDR"),
+            min_size=_MIN_REAL_GRLDR_BYTES,
+            app_root=self.app_root,
+            provenance_rel="grub/upstream/provenance.json",
+        )
+
+    def _find_reactos_binary(self) -> Path | None:
+        dirs: list[Path] = []
+        env_dir = os.environ.get("SMARTBOOT_REACTOS_DIR", "").strip()
+        if env_dir:
+            dirs.append(Path(env_dir))
+        dirs.append(self.res / "reactos" / "upstream")
+        return _find_verified_upstream_file(
+            dirs,
+            ("freeldr.sys", "FREELDR.SYS"),
+            min_size=_MIN_REAL_FREELDR_BYTES,
+            app_root=self.app_root,
+            provenance_rel="reactos/upstream/provenance.json",
+        )
+
+    def _find_uefi_shell_binaries(self) -> tuple[Path, Path | None] | None:
+        dirs: list[Path] = []
+        env_dir = os.environ.get("SMARTBOOT_UEFI_SHELL_DIR", "").strip()
+        if env_dir:
+            dirs.append(Path(env_dir))
+        dirs.extend(
+            [
+                self.res / "uefi" / "upstream",
+                Path("/usr/share/edk2-shell/x64"),
+                Path("/usr/share/ovmf"),
+                Path("/usr/share/qemu"),
+            ]
+        )
+        x64 = _find_verified_upstream_file(
+            dirs,
+            ("Shell.efi", "Shell_Full.efi", "BOOTX64.EFI"),
+            min_size=_MIN_REAL_UEFI_SHELL_BYTES,
+            app_root=self.app_root,
+            provenance_rel="uefi/upstream/provenance.json",
+        )
+        if x64 is None or not validate_pe_efi_binary(x64):
+            return None
+        aa64_dirs = [Path("/usr/share/edk2-shell/aarch64"), *dirs]
+        aa64 = _find_verified_upstream_file(
+            aa64_dirs,
+            ("Shell.efi", "Shell_Full.efi", "BOOTAA64.EFI"),
+            min_size=_MIN_REAL_UEFI_SHELL_BYTES,
+            app_root=self.app_root,
+            provenance_rel="uefi/upstream/provenance.json",
+        )
+        if aa64 is not None and not validate_pe_efi_binary(aa64):
+            aa64 = None
+        return x64, aa64
+
+    # ------------------------------------------------------------------
+    # Bootloader installers (fail closed if genuine binaries/tools absent)
+    # ------------------------------------------------------------------
+
+    def _install_freedos(self, mount_dir: Path, log: Optional[Callable[[str], None]]) -> None:
+        kernel_src, cmd_src = self._find_freedos_binaries()
+        if kernel_src is None or cmd_src is None:
+            raise BootloaderInstallError(
+                "FreeDOS installation failed: genuine upstream KERNEL.SYS and COMMAND.COM "
+                "were not found on this host (demo stub payloads are disabled)."
+            )
+        shutil.copy2(kernel_src, mount_dir / "KERNEL.SYS")
+        shutil.copy2(cmd_src, mount_dir / "COMMAND.COM")
+
+        (mount_dir / "FDCONFIG.SYS").write_text(
             "FILES=40\r\nBUFFERS=20\r\nLASTDRIVE=Z\r\n",
-            self.app_root,
+            encoding="utf-8",
         )
-        autoexec = load_text_resource(
-            "freedos",
-            "AUTOEXEC.BAT",
-            "@ECHO OFF\r\nPROMPT $P$G\r\nECHO SmartBoot FreeDOS Ready.\r\n",
-            self.app_root,
+        (mount_dir / "AUTOEXEC.BAT").write_text(
+            "@ECHO OFF\r\nPROMPT $P$G\r\nECHO FreeDOS Ready.\r\n",
+            encoding="utf-8",
         )
-        (mount_dir / "FDCONFIG.SYS").write_text(fdcfg, encoding="utf-8")
-        (mount_dir / "AUTOEXEC.BAT").write_text(autoexec, encoding="utf-8")
         if log:
-            log(f"Installed FreeDOS ({', '.join(copied) if copied else 'configs'}, FDCONFIG.SYS, AUTOEXEC.BAT).")
+            log(f"Installed genuine FreeDOS ({kernel_src.name}, {cmd_src.name}, FDCONFIG.SYS, AUTOEXEC.BAT).")
 
     def _install_msdos_files(self, mount_dir: Path, log: Optional[Callable[[str], None]]) -> None:
-        # Install real-mode DOS startup shell & IO/MSDOS chainload placeholders backed by bundled FreeDOS-compatible real-mode payloads
-        kernel = load_bytes_resource("freedos", "KERNEL.SYS", b"", self.app_root)
-        cmd = load_bytes_resource("freedos", "COMMAND.COM", b"", self.app_root)
-        if kernel:
-            (mount_dir / "IO.SYS").write_bytes(kernel)
-            (mount_dir / "MSDOS.SYS").write_bytes(b";SmartBoot MS-DOS Boot Configuration\r\n[Options]\r\nBootGUI=0\r\n")
-        if cmd:
-            (mount_dir / "COMMAND.COM").write_bytes(cmd)
-        (mount_dir / "AUTOEXEC.BAT").write_text("@ECHO OFF\r\nPROMPT $P$G\r\nECHO SmartBoot DOS Prompt Ready.\r\n", encoding="utf-8")
+        io_src, msdos_src, cmd_src = self._find_msdos_binaries()
+        if io_src is None or msdos_src is None or cmd_src is None:
+            raise BootloaderInstallError(
+                "MS-DOS boot mode is unsupported: genuine MS-DOS binaries (IO.SYS, MSDOS.SYS, COMMAND.COM) "
+                "are not bundled. Set SMARTBOOT_MSDOS_DIR to a directory containing genuine MS-DOS files."
+            )
+        shutil.copy2(io_src, mount_dir / "IO.SYS")
+        shutil.copy2(msdos_src, mount_dir / "MSDOS.SYS")
+        shutil.copy2(cmd_src, mount_dir / "COMMAND.COM")
+        (mount_dir / "AUTOEXEC.BAT").write_text("@ECHO OFF\r\nPROMPT $P$G\r\n", encoding="utf-8")
         (mount_dir / "CONFIG.SYS").write_text("FILES=30\r\nBUFFERS=20\r\n", encoding="utf-8")
         if log:
-            log("Installed MS-DOS compatible real-mode boot files (IO.SYS, MSDOS.SYS, COMMAND.COM, CONFIG.SYS, AUTOEXEC.BAT).")
+            log("Installed verified MS-DOS boot files (IO.SYS, MSDOS.SYS, COMMAND.COM, CONFIG.SYS, AUTOEXEC.BAT).")
+
+    @staticmethod
+    def _run_tool(cmd: list[str], *, cancel: Optional[threading.Event] = None, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+        if cancel is None:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
+            if cancel.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                raise BootloaderInstallError("Bootloader installation cancelled.")
+            if time.monotonic() >= deadline:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+                raise BootloaderInstallError(f"Bootloader command {cmd[0]} timed out after {timeout}s.")
+            time.sleep(0.05)
+        out, err = proc.communicate()
+        return subprocess.CompletedProcess(cmd, proc.returncode, out or "", err or "")
 
     def _install_syslinux(
         self,
@@ -352,44 +692,63 @@ class BootloaderInstaller:
         mount_dir: Path,
         log: Optional[Callable[[str], None]],
         legacy: bool = False,
+        cancel: Optional[threading.Event] = None,
     ) -> None:
         version = "4.07" if legacy else "6.04"
+        tool = shutil.which("syslinux")
+        if not tool:
+            raise BootloaderInstallError(
+                f"Syslinux {version} installation failed: 'syslinux' executable is not installed."
+            )
+        mod_dir = self._find_syslinux_bios_dir()
+        if mod_dir is None:
+            raise BootloaderInstallError(
+                f"Syslinux {version} installation failed: genuine Syslinux BIOS modules (menu.c32) were not found."
+            )
+
+        sep = "p" if device.device_id and device.device_id[-1].isdigit() else ""
+        part1 = f"{device.device_id}{sep}1"
+        if not os.path.exists(part1):
+            raise BootloaderInstallError(
+                f"Syslinux {version} installation failed: target partition {part1} does not exist."
+            )
+
         sys_dir = mount_dir / "boot" / "syslinux"
         sys_dir.mkdir(parents=True, exist_ok=True)
-        for mod_dir in (self.res / "syslinux", Path("/usr/lib/syslinux/modules/bios")):
-            if mod_dir.is_dir():
-                for mod in mod_dir.glob("*.c32"):
-                    shutil.copy2(mod, sys_dir / mod.name)
-
-        # Ensure bundled menu.c32 and ldlinux.sys are present even if loaded from smartboot.res
-        for asset in ("menu.c32", "ldlinux.sys"):
-            dest = sys_dir / asset
-            if not dest.exists():
-                raw = load_bytes_resource("syslinux", asset, b"", self.app_root)
-                if raw:
-                    dest.write_bytes(raw)
+        for mod in mod_dir.glob("*.c32"):
+            shutil.copy2(mod, sys_dir / mod.name)
 
         cfg = sys_dir / "syslinux.cfg"
         if not cfg.exists():
-            default_cfg = load_text_resource(
-                "syslinux",
-                "syslinux.cfg",
-                f"# Syslinux {version}\nDEFAULT smartboot\nTIMEOUT 50\nPROMPT 1\n\nLABEL smartboot\n  MENU LABEL Boot SmartBoot\n  LOCALBOOT 0\n",
-                self.app_root,
+            cfg.write_text(
+                f"# Syslinux {version}\nDEFAULT smartboot\nTIMEOUT 50\nPROMPT 1\n\n"
+                "LABEL smartboot\n  MENU LABEL Boot Local Drive\n  LOCALBOOT 0\n",
+                encoding="utf-8",
             )
-            if legacy and "4.07" not in default_cfg:
-                default_cfg = f"# Syslinux {version} (Legacy)\n" + default_cfg
-            cfg.write_text(default_cfg, encoding="utf-8")
 
-        tool = shutil.which("syslinux")
-        sep = "p" if device.device_id[-1].isdigit() else ""
-        part1 = f"{device.device_id}{sep}1"
-        if tool and os.path.exists(part1):
-            proc = subprocess.run([tool, "--install", "--directory", "/boot/syslinux", part1], capture_output=True, text=True, timeout=30)
-            if proc.returncode != 0 and log:
-                log(f"Syslinux VBR install returned {proc.returncode}: {proc.stderr.strip()}")
+        proc = self._run_tool(
+            [tool, "--install", "--directory", "/boot/syslinux", part1],
+            cancel=cancel,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise BootloaderInstallError(
+                f"Syslinux {version} VBR installation failed on {part1} (exit {proc.returncode}): {detail}"
+            )
+
+        ldlinux = sys_dir / "ldlinux.sys"
+        if not ldlinux.is_file() or _is_stub_payload(ldlinux.read_bytes(), min_size=_MIN_REAL_SYSLINUX_LOADER_BYTES):
+            raise BootloaderInstallError(
+                f"Syslinux {version} installation verification failed: genuine ldlinux.sys missing at {ldlinux}."
+            )
+        if not (sys_dir / "menu.c32").is_file() or not cfg.is_file():
+            raise BootloaderInstallError(
+                f"Syslinux {version} verification failed: expected menu.c32 or syslinux.cfg missing."
+            )
+
         if log:
-            log(f"Installed Syslinux {version} bootloader (/boot/syslinux/syslinux.cfg, ldlinux.sys, menu.c32).")
+            log(f"Installed and verified Syslinux {version} bootloader on {part1} (/boot/syslinux/ldlinux.sys).")
 
     def _install_grub2(
         self,
@@ -397,73 +756,84 @@ class BootloaderInstaller:
         mount_dir: Path,
         scheme: str,
         log: Optional[Callable[[str], None]],
+        cancel: Optional[threading.Event] = None,
     ) -> None:
+        tool = shutil.which("grub-install") or shutil.which("grub2-install")
+        if not tool:
+            raise BootloaderInstallError(
+                "GRUB 2.06 installation failed: 'grub-install' / 'grub2-install' is not installed on this host."
+            )
+
+        if scheme != "gpt" and not os.path.exists(device.device_id):
+            raise BootloaderInstallError(
+                f"GRUB 2.06 MBR installation failed: target device {device.device_id} does not exist."
+            )
+
         grub_dir = mount_dir / "boot" / "grub"
         grub_dir.mkdir(parents=True, exist_ok=True)
-        tool = shutil.which("grub-install") or shutil.which("grub2-install")
-        if tool:
-            target = "x86_64-efi" if scheme == "gpt" else "i386-pc"
-            cmd = [tool, f"--target={target}", f"--boot-directory={mount_dir / 'boot'}", "--removable"]
-            if scheme == "gpt":
-                cmd.append(f"--efi-directory={mount_dir}")
-            else:
-                cmd.append(device.device_id)
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            if proc.returncode != 0 and log:
-                log(f"grub-install exited with {proc.returncode}: {proc.stderr.strip()}")
+        target = "x86_64-efi" if scheme == "gpt" else "i386-pc"
+        cmd = [tool, f"--target={target}", f"--boot-directory={mount_dir / 'boot'}", "--removable"]
+        if scheme == "gpt":
+            cmd.append(f"--efi-directory={mount_dir}")
         else:
-            boot_img = load_bytes_resource("grub2", "boot.img", b"", self.app_root)
-            if boot_img:
-                (grub_dir / "boot.img").write_bytes(boot_img)
+            cmd.append(device.device_id)
+
+        proc = self._run_tool(cmd, cancel=cancel, timeout=60)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise BootloaderInstallError(
+                f"GRUB 2.06 installation failed (exit {proc.returncode}): {detail}"
+            )
 
         cfg = grub_dir / "grub.cfg"
         if not cfg.exists():
-            default_cfg = load_text_resource(
-                "grub2",
-                "grub.cfg",
-                'set timeout=5\nset default=0\n\nmenuentry "SmartBoot GRUB 2.06 Shell" {\n  echo "GRUB2 ready."\n}\n',
-                self.app_root,
+            cfg.write_text(
+                'set timeout=5\nset default=0\n\nmenuentry "SmartBoot GRUB2" {\n  echo "GRUB2 ready."\n}\n',
+                encoding="utf-8",
             )
-            cfg.write_text(default_cfg, encoding="utf-8")
 
-        # Also stage legacy menu.lst if present in res/grub/
-        legacy_lst = load_text_resource("grub", "menu.lst", "", self.app_root)
-        if legacy_lst and not (grub_dir / "menu.lst").exists():
-            (grub_dir / "menu.lst").write_text(legacy_lst, encoding="utf-8")
+        if scheme == "gpt":
+            efi_candidates = list((mount_dir / "EFI").rglob("*.efi")) if (mount_dir / "EFI").is_dir() else []
+            if not any(validate_pe_efi_binary(p) for p in efi_candidates):
+                raise BootloaderInstallError(
+                    "GRUB 2.06 UEFI verification failed: no valid EFI binary generated under /EFI."
+                )
+        else:
+            if not (grub_dir / "i386-pc" / "core.img").is_file():
+                raise BootloaderInstallError(
+                    "GRUB 2.06 BIOS verification failed: /boot/grub/i386-pc/core.img was not created."
+                )
 
         if log:
-            log("Installed GRUB 2.06 bootloader (/boot/grub/grub.cfg & menu.lst).")
+            log(f"Installed and verified GRUB 2.06 ({target}) bootloader (/boot/grub/grub.cfg).")
 
     def _install_grub4dos(self, mount_dir: Path, log: Optional[Callable[[str], None]]) -> None:
-        boot_img = load_bytes_resource("grub2", "boot.img", b"", self.app_root)
-        if not boot_img or len(boot_img) < 512:
-            boot_img = build_mbr_boot_code(0x80) + (b"\x00" * 70) + b"\x55\xAA"
-        grldr_payload = boot_img + b"\nGRUB4DOS SMARTBOOT STAGE\x00"
-        (mount_dir / "grldr").write_bytes(grldr_payload)
-
-        menu_lst = load_text_resource(
-            "grub",
-            "menu.lst",
-            "timeout 5\ndefault 0\n\ntitle SmartBoot GRUB4DOS Chainload\nroot (hd0,0)\nchainloader +1\n",
-            self.app_root,
+        grldr_src = self._find_grub4dos_binary()
+        if grldr_src is None:
+            raise BootloaderInstallError(
+                "GRUB4DOS boot mode is unsupported: genuine upstream 'grldr' binary is not bundled."
+            )
+        shutil.copy2(grldr_src, mount_dir / "grldr")
+        (mount_dir / "menu.lst").write_text(
+            "timeout 5\ndefault 0\n\ntitle Chainload First Partition\nroot (hd0,0)\nchainloader +1\n",
+            encoding="utf-8",
         )
-        (mount_dir / "menu.lst").write_text(menu_lst, encoding="utf-8")
         if log:
-            log("Installed GRUB4DOS bootloader (/grldr, /menu.lst).")
+            log("Installed verified GRUB4DOS bootloader (/grldr, /menu.lst).")
 
     def _install_reactos(self, mount_dir: Path, log: Optional[Callable[[str], None]]) -> None:
-        # Stage FreeLoader (freeldr.sys + freeldr.ini) for ReactOS live/setup boot
-        freeldr_bin = load_bytes_resource("mbr", "mbr.bin", b"", self.app_root)
-        if len(freeldr_bin) < 512:
-            freeldr_bin = build_mbr_boot_code(0x80) + (b"\x00" * 70) + b"\x55\xAA"
-        freeldr_sys = freeldr_bin + b"\x00REACTOS_FREELDR_SMARTBOOT\x00"
-        (mount_dir / "freeldr.sys").write_bytes(freeldr_sys)
+        freeldr_src = self._find_reactos_binary()
+        if freeldr_src is None:
+            raise BootloaderInstallError(
+                "ReactOS FreeLoader boot mode is unsupported: genuine upstream 'freeldr.sys' is not bundled."
+            )
+        shutil.copy2(freeldr_src, mount_dir / "freeldr.sys")
         (mount_dir / "freeldr.ini").write_text(
             "[FREELOADER]\r\n"
             "DefaultOS=ReactOS\r\n"
             "TimeOut=5\r\n\r\n"
             "[Display]\r\n"
-            "TitleText=SmartBoot ReactOS Boot Manager\r\n"
+            "TitleText=ReactOS Boot Manager\r\n"
             "MinimalUI=No\r\n\r\n"
             "[Operating Systems]\r\n"
             'ReactOS="ReactOS"\r\n\r\n'
@@ -472,57 +842,27 @@ class BootloaderInstaller:
             encoding="utf-8",
         )
         if log:
-            log("Installed ReactOS FreeLoader bootloader (/freeldr.sys, /freeldr.ini).")
+            log("Installed verified ReactOS FreeLoader bootloader (/freeldr.sys, /freeldr.ini).")
 
     def _install_uefi_shell(self, mount_dir: Path, log: Optional[Callable[[str], None]]) -> None:
+        found = self._find_uefi_shell_binaries()
+        if found is None:
+            raise BootloaderInstallError(
+                "UEFI Shell boot mode is unsupported: genuine upstream EDK2 UEFI Shell EFI binary is not bundled or installed."
+            )
+        x64_src, aa64_src = found
         efi_boot = mount_dir / "EFI" / "BOOT"
         efi_boot.mkdir(parents=True, exist_ok=True)
-        try:
-            from res.uefi.build_uefi_ntfs import _build_pe_efi_binary  # type: ignore[import-not-found]
+        shutil.copy2(x64_src, efi_boot / "BOOTX64.EFI")
+        if aa64_src is not None:
+            shutil.copy2(aa64_src, efi_boot / "BOOTAA64.EFI")
 
-            x64_bin = _build_pe_efi_binary("x64", "SmartBoot UEFI Interactive Shell x64\r\n")
-            aa64_bin = _build_pe_efi_binary("aa64", "SmartBoot UEFI Interactive Shell AA64\r\n")
-        except Exception:
-            x64_bin = _fallback_pe_efi_binary(0x8664)
-            aa64_bin = _fallback_pe_efi_binary(0xAA64)
-
-        (efi_boot / "BOOTX64.EFI").write_bytes(x64_bin)
-        (efi_boot / "BOOTAA64.EFI").write_bytes(aa64_bin)
-
-        nsh = load_text_resource(
-            "uefi",
-            "startup.nsh",
-            "@echo -off\r\necho SmartBoot UEFI Shell ready.\r\nver\r\nmap -r\r\n",
-            self.app_root,
+        (mount_dir / "startup.nsh").write_text(
+            "@echo -off\r\necho UEFI Interactive Shell\r\nver\r\nmap -r\r\n",
+            encoding="utf-8",
         )
-        (mount_dir / "startup.nsh").write_text(nsh, encoding="utf-8")
         if log:
-            log("Installed UEFI Shell (/EFI/BOOT/BOOTX64.EFI, BOOTAA64.EFI, /startup.nsh).")
-
-
-def _fallback_pe_efi_binary(machine: int) -> bytes:
-    """Minimal self-contained valid PE32+ EFI Application binary fallback."""
-    buf = bytearray(0x400)
-    buf[0:2] = b"MZ"
-    struct.pack_into("<I", buf, 0x3C, 0x80)
-    buf[0x80:0x84] = b"PE\x00\x00"
-    struct.pack_into("<HHIIIHH", buf, 0x84, machine, 1, 0, 0, 0, 240, 0x0206)
-    opt = 0x98
-    struct.pack_into("<HBB", buf, opt, 0x020B, 14, 0)
-    struct.pack_into("<I", buf, opt + 4, 0x200)
-    struct.pack_into("<I", buf, opt + 16, 0x1000)
-    struct.pack_into("<I", buf, opt + 20, 0x1000)
-    struct.pack_into("<Q", buf, opt + 24, 0x400000)
-    struct.pack_into("<II", buf, opt + 32, 0x1000, 0x200)
-    struct.pack_into("<II", buf, opt + 56, 0x2000, 0x200)
-    struct.pack_into("<HH", buf, opt + 68, 10, 0)
-    struct.pack_into("<I", buf, opt + 108, 16)
-    sec = 0x188
-    buf[sec : sec + 8] = b".text\x00\x00\x00"
-    struct.pack_into("<IIIIIIHHI", buf, sec + 8, 0x200, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
-    buf[0x200:0x203] = b"\x31\xC0\xC3" if machine == 0x8664 else b"\x00\x00\x80\xD2"
-    return bytes(buf)
-
+            log("Installed verified upstream UEFI Shell (/EFI/BOOT/BOOTX64.EFI, /startup.nsh).")
 
 
 def _choose_scheme(info: ImageInfo, scheme: str) -> str:

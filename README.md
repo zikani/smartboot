@@ -38,17 +38,19 @@ You can also trigger a release build manually from **Actions -> SmartBoot Build 
 ## Key Features
 
 ### Drive Properties
-- **USB Device Detection & Lock Checks**: Real hardware enumeration via Windows `Win32_DiskDrive`, Linux `lsblk`, and macOS `diskutil`, open-handle lock detection (`res/hogger/lock_check.ps1`, `lsof`, `fuser`), and strict system disk protection (`PhysicalDrive0`, `/dev/sda`, `/dev/disk0`).
-- **Save Drive Backup**: Export an attached USB drive directly to a raw `.img` backup file.
+- **USB Device Detection, Lock Checks & Canonical Safety**: Real hardware enumeration via Windows `Win32_DiskDrive`, Linux `lsblk`, and macOS `diskutil`, open-handle lock detection (`res/hogger/lock_check.ps1`, `lsof`, `fuser`), canonical system/boot/EFI disk identity protection across all OSes, and post-open handle identity/geometry validation before destructive writes.
+- **Save Drive Backup**: Export an attached USB drive directly to a raw `.img` or fixed `.vhd` image file.
 - **Boot Selection & Split Image Picker**:
-  - Supports **Disk or ISO image** (`.iso`, `.img`, `.dd`, `.bin`, plus compressed streams `.gz`, `.xz`, `.bz2`, `.zip`), **FreeDOS**, **MS-DOS**, **Syslinux 6.04**, **GRUB 2.06**, and **Non bootable**.
+  - Supports **Disk or ISO image** (`.iso`, `.img`, `.dd`, `.bin`, plus compressed streams `.gz`, `.xz`, `.bz2`, `.zst`, `.zip`, `.vhd`), **Non bootable**, and external/host-supplied boot modes (**FreeDOS**, **MS-DOS**, **Syslinux 4.07/6.04**, **GRUB 2.06**, **GRUB4DOS**, **ReactOS**, **UEFI Shell**).
+  - Genuine upstream bootloaders are required for DOS/Syslinux/GRUB/ReactOS/UEFI Shell modes (via host packages or `SMARTBOOT_*_DIR` env vars); SmartBoot fails closed instead of substituting demo payloads.
   - Drag-and-drop image loading, recent image history menu, and single-pass **MD5 / SHA1 / SHA256 / SHA512** checksum calculation & verification (`#`).
+  - Expanded compressed-stream preflight sizing and per-chunk target-capacity guards prevent overruns when compressed streams expand past drive capacity.
 - **Contextual Options**:
   - **Image option** (*Standard Windows installation* or *Windows To Go*) automatically appears for Windows installation ISOs.
   - **Persistent partition size** slider (`writable` for Ubuntu-based live ISOs, `persistence` with `persistence.conf` for Debian-based live ISOs) automatically appears for Linux Live ISOs across Linux, Windows, and macOS formatters.
 - **Partition Scheme, MBR & UEFI:NTFS**:
   - `MBR`, `GPT`, or `Automatic` synchronized with `BIOS (or UEFI-CSM)`, `UEFI (non CSM)`, and `BIOS or UEFI`.
-  - Cross-platform 440-byte relocating LBA MBR (`INT 13h AH=42h`, `res/mbr/mbr.bin`) preserving sector-0 partition tables, plus executable x64/ARM64 PE32+ UEFI:NTFS helper image (`res/uefi/uefi-ntfs.img`).
+  - Cross-platform 440-byte relocating LBA MBR (`INT 13h AH=42h`, `res/mbr/mbr.bin`) preserving sector-0 partition tables. `UEFI:NTFS` is marked incomplete/disabled unless a verified upstream `res/uefi/upstream/uefi-ntfs.img` with `provenance.json` is supplied; by default, large Windows `install.wim` files use FAT32 with automatic `.swm` splitting.
 - **Advanced Drive Properties**:
   - *List USB Hard Drives*
   - *Add fixes for old BIOSes* (cylinder alignment and trailing compatibility partition)
@@ -56,19 +58,19 @@ You can also trigger a release build manually from **Actions -> SmartBoot Build 
 
 ### Format Options
 - **Volume Label**: Automatically populated from ISO9660 / Joliet Primary Volume Descriptors and sanitized to match filesystem length rules.
-- **Filesystems & Cluster Sizes**: `FAT32`, `Large FAT32`, `NTFS`, `exFAT`, `UDF`, `ext4`, `ext3`, `ext2` with cluster sizes from `512 bytes` up to `64 kilobytes`.
+- **Filesystems & Cluster Sizes**: `FAT32`, `Large FAT32`, `FAT`, `NTFS`, `exFAT`, `UDF`, `ReFS`, `ext4`, `ext3`, `ext2` (availability depends on host OS tools) with cluster sizes from `512 bytes` up to `64 kilobytes`.
 - **Advanced Format Options**:
   - *Quick format*
   - *Create extended label and icon files* (`autorun.inf` and `SmartBoot.ico`)
-  - *Verify written image / files (SHA-256 read-back)*
-  - *Check device for bad blocks* (`1` to `4` passes of `0x00`, `0xFF`, `0x55`, `0xAA` write-read-verify checks)
+  - *Verify written files against source*: compares raw uncompressed DD bytes or SHA-256 digests against the source ISO manifest when available (explicitly falls back to destination readability checks when no source manifest exists; skipped for compressed raw DD streams).
+  - *Check device for bad blocks*: **non-destructive read-only scan by default** (`1` to `4` passes); an optional *Destructive write test* (`0x00`, `0xFF`, `0x55`, `0xAA`) requires a separate critical confirmation dialog and permanently overwrites target data without restoration.
 
 ### Customization & Bundled Resources
 - **ISOHybrid Mode Prompt**: Choose between *ISO Image mode (Recommended)* and *DD Image mode* for hybrid images.
 - **Windows User Experience (WUE)**: Generate `autounattend.xml` and `SmartBoot_InPlace_Upgrade.cmd` (`res/setup/in_place_bypass.cmd`) to bypass 4GB+ RAM / Secure Boot / TPM 2.0 checks, bypass online Microsoft account requirements, pre-create a local Administrator account, skip privacy prompts, and disable automatic BitLocker encryption.
 - **Windows To Go & WIM Splitting**: Apply `install.wim` / `install.esd` with `wimlib-imagex` or `DISM` and offline SAN policy (`SanPolicy=4`), or automatically split >4 GiB `install.wim` files for FAT32 targets.
-- **Resource Bundle & Portable INI**: Dual loose `res/` and packed `res/smartboot.res` loading verified against `res/manifest.json` SHA-256 digests, plus portable `smartboot.ini` overrides.
-- **Live Log & Settings**: Light/Dark themes, Live Log viewer (Save, Copy, Clear), and persistent JSON settings (`settings.json`).
+- **Resource Bundle & Portable INI**: English UI with dual loose `res/` and packed `res/smartboot.res` loading verified against `res/manifest.json` SHA-256 digests, plus portable `smartboot.ini` overrides.
+- **Live Log & Settings**: Light/Dark themes, Live Log viewer (Save, Copy, Clear), cooperative cancellation without forceful thread termination, and persistent JSON settings (`settings.json`).
 
 ---
 
@@ -99,18 +101,18 @@ python3 res/freedos/build_dos.py
 python3 res/scripts/pack_resources.py
 
 pip install pyinstaller pillow
-pyinstaller --noconfirm --clean --windowed --onefile --name SmartBoot --paths src --icon res/icons/smartboot.ico --add-data "res:res" --hidden-import res.uefi.build_uefi_ntfs main.py
+pyinstaller --noconfirm --clean --windowed --onefile --name SmartBoot --paths src --additional-hooks-dir packaging/hooks --exclude-module usb.core --exclude-module usb.backend --exclude-module usb.util --exclude-module usb._objfinalizer --icon res/icons/smartboot.ico --add-data "res:res" --hidden-import res.uefi.build_uefi_ntfs main.py
 ```
 
 *(On Windows cmd/PowerShell, use `--add-data "res;res"`.)*
 
-### Run Headless via noVNC (Port 3000)
+### Run Headless via noVNC (Loopback Port 3000)
 
 ```bash
 npm run dev
 ```
 
-`server.mjs` starts `Xvfb :99`, `openbox`, `x11vnc`, `python3 main.py`, and `websockify` serving noVNC on port `3000`.
+`server.mjs` allocates an available Xvfb display (`:99..:199`) with PID-verified stale lock cleanup and a private runtime directory, starts `openbox`, `x11vnc`, `python3 main.py`, and binds `websockify`/noVNC to loopback (`127.0.0.1:3000`) by default (external binding requires explicit opt-in and authentication).
 
 ### Run Tests
 

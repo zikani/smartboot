@@ -12,7 +12,7 @@ import subprocess
 import uuid
 import zipfile
 from pathlib import Path
-from typing import BinaryIO, Iterator
+from typing import BinaryIO, Callable, Iterator, Optional
 
 
 COMPRESSED_EXTENSIONS = (".gz", ".xz", ".bz2", ".zst", ".zip", ".vhd")
@@ -94,7 +94,7 @@ class _BoundedBinaryReader:
 
 @contextlib.contextmanager
 def open_image_stream(path: Path) -> Iterator[tuple[BinaryIO, int]]:
-    """Open an uncompressed, compressed, or Fixed VHD image stream yielding (file_obj, estimated_size)."""
+    """Open an uncompressed, compressed, or Fixed VHD image stream yielding (file_obj, known_size_or_0)."""
     ext = path.suffix.lower()
     if ext == ".gz":
         with gzip.open(path, "rb") as gz:
@@ -112,12 +112,20 @@ def open_image_stream(path: Path) -> Iterator[tuple[BinaryIO, int]]:
         zstd_bin = shutil.which("zstd")
         if zstd_bin:
             proc = subprocess.Popen([zstd_bin, "-dc", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            normal_exit = False
             try:
                 assert proc.stdout is not None
                 yield proc.stdout, 0  # type: ignore[misc]
+                normal_exit = True
             finally:
-                proc.terminate()
-                proc.wait(timeout=5)
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                elif normal_exit and proc.returncode not in (0, None):
+                    err = ""
+                    if proc.stderr is not None:
+                        err = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"zstd decompression failed (exit {proc.returncode}): {err}")
             return
         raise RuntimeError("Decompressing .zst images requires 'zstd' installed in PATH.")
     if ext == ".vhd":
@@ -147,3 +155,50 @@ def open_image_stream(path: Path) -> Iterator[tuple[BinaryIO, int]]:
 
     with path.open("rb") as raw:
         yield raw, path.stat().st_size
+
+
+def preflight_stream_size(
+    path: Path,
+    *,
+    max_bytes: Optional[int] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> int:
+    """Measure exact uncompressed stream size before opening a target device destructively.
+
+    Raises ValueError immediately if the expanded stream exceeds `max_bytes` (when > 0).
+    """
+    ext = path.suffix.lower()
+    if ext not in COMPRESSED_EXTENSIONS:
+        size = path.stat().st_size
+        if max_bytes and max_bytes > 0 and size > max_bytes:
+            raise ValueError(
+                f"Image size ({size} bytes) exceeds target device capacity ({max_bytes} bytes)."
+            )
+        return size
+
+    total = 0
+    chunk_size = 1024 * 1024
+    with open_image_stream(path) as (stream, known_size):
+        if ext == ".vhd" and known_size > 0:
+            if max_bytes and max_bytes > 0 and known_size > max_bytes:
+                raise ValueError(
+                    f"VHD payload size ({known_size} bytes) exceeds target device capacity ({max_bytes} bytes)."
+                )
+            return known_size
+        if ext == ".zip" and known_size > 0 and max_bytes and max_bytes > 0 and known_size > max_bytes:
+            raise ValueError(
+                f"Archived image size ({known_size} bytes) exceeds target device capacity ({max_bytes} bytes)."
+            )
+        while True:
+            if cancel_check and cancel_check():
+                raise InterruptedError("Preflight stream size scan cancelled.")
+            buf = stream.read(chunk_size)
+            if not buf:
+                break
+            total += len(buf)
+            if max_bytes and max_bytes > 0 and total > max_bytes:
+                raise ValueError(
+                    f"Expanded image stream ({total}+ bytes) exceeds target device capacity ({max_bytes} bytes)."
+                )
+    return total
+

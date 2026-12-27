@@ -1,34 +1,22 @@
 {
   "format": "smartboot-res-v1",
-  "count": 28,
+  "count": 22,
   "assets": {
     "freedos/AUTOEXEC.BAT": {
       "size": 67,
       "sha256": "7cbfbda08f14812dc775b0fa0c0fa7d5272fe780391a744bb9afb8b59a0d5fb9"
     },
-    "freedos/COMMAND.COM": {
-      "size": 100,
-      "sha256": "d4a91d95cee25c2e535b7fcc9fb545122cfbfe78381b23326df4eb2381b2a599"
-    },
     "freedos/FDCONFIG.SYS": {
       "size": 44,
       "sha256": "b14b1dd67225b43c895f6f2c4b18abbd13a82cee3a09808205543aa54e2608d2"
     },
-    "freedos/KERNEL.SYS": {
-      "size": 97,
-      "sha256": "6d16fcffd437cd7f6643f13911ac2302045af3dccf7a3507fc824f0d8ff3e1e8"
-    },
     "freedos/build_dos.py": {
-      "size": 4503,
-      "sha256": "050e4d0e9770746be019a61595b7a375531691619feaf2ed95c201e29f80fb91"
+      "size": 892,
+      "sha256": "f576dee4e2140351a74777e0e3ef92463d48a221dc28a623d352cdd2545d7176"
     },
     "grub/menu.lst": {
       "size": 77,
       "sha256": "cf822f44c7927562a7363ed23652e32a749b6b92a16721be07f4df4dc7473130"
-    },
-    "grub2/boot.img": {
-      "size": 512,
-      "sha256": "50b4970644c6108fc61834b65e0cd83df5ff333803ecb90b81f786e0da5b848c"
     },
     "grub2/grub.cfg": {
       "size": 98,
@@ -86,29 +74,17 @@
       "size": 180,
       "sha256": "f2b6c8361f7197d4058c6c89f554a33a954db45fa61ca5c0e1d1b040dc4d7321"
     },
-    "syslinux/ldlinux.sys": {
-      "size": 512,
-      "sha256": "c27dd8660b7f6aafc26204689e775ef59fd3b8194b3ba4d87286be6edf00367c"
-    },
-    "syslinux/menu.c32": {
-      "size": 34,
-      "sha256": "632033892a6229b39eedfb1a664f3cd9d21c7d81fba861251241cb203a3ceb59"
-    },
     "syslinux/syslinux.cfg": {
       "size": 110,
       "sha256": "94ba074e363ee1747dff2413ed6e5c161fdabdf31746f3d83e17bc606134e995"
     },
     "uefi/build_uefi_ntfs.py": {
-      "size": 9515,
-      "sha256": "92830bdad19cb7060b9a4d7255c9ad40b5bfff7a35011776388c7081ebac3952"
+      "size": 828,
+      "sha256": "c7de203d5063fd27f8eea9fa599d3076960262c8e5d971eb4823f06e8e5436cb"
     },
     "uefi/startup.nsh": {
       "size": 170,
       "sha256": "15f6e3003e3fca938b0d8863b81799600e672662035ee0ad867012f0e5618cde"
-    },
-    "uefi/uefi-ntfs.img": {
-      "size": 1048576,
-      "sha256": "69d18b8dfa191b46aa7a98aa19c5792681106797d347ccb2308355d4a3e722a4"
     },
     "uefi/uefi_ntfs.cfg": {
       "size": 126,

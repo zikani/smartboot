@@ -18,6 +18,7 @@ from typing import Optional, Protocol
 from imaging.safety import (
     CanonicalDiskIdentity,
     UnsafeTargetError,
+    _diskutil_info_plist,
     assert_safe_target_device,
     get_mounted_sources_for_disk,
     major_minor,
@@ -34,6 +35,10 @@ OPEN_EXISTING = 3
 FILE_ATTRIBUTE_NORMAL = 0x00000080
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _BLKGETSIZE64 = 0x80081272
+_DKIOCGETBLOCKSIZE = 0x40046418
+_DKIOCGETBLOCKCOUNT = 0x40086419
+IOCTL_STORAGE_GET_DEVICE_NUMBER = 0x002D1080
+IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C
 
 
 class DeviceError(RuntimeError):
@@ -66,6 +71,81 @@ def _query_fd_size_bytes(fd: int, is_blk: bool) -> int:
     return int(end)
 
 
+def _query_darwin_fd_size_bytes(fd: int) -> int:
+    """Query exact device size from an opened macOS raw/block descriptor via DKIOC ioctls or lseek."""
+    try:
+        import fcntl
+
+        blk_cnt_buf = bytearray(8)
+        blk_sz_buf = bytearray(4)
+        fcntl.ioctl(fd, _DKIOCGETBLOCKCOUNT, blk_cnt_buf, True)
+        fcntl.ioctl(fd, _DKIOCGETBLOCKSIZE, blk_sz_buf, True)
+        blk_cnt = struct.unpack("<Q", blk_cnt_buf)[0]
+        blk_sz = struct.unpack("<I", blk_sz_buf)[0]
+        if blk_cnt > 0 and blk_sz > 0:
+            return int(blk_cnt * blk_sz)
+    except Exception:
+        pass
+    try:
+        cur = os.lseek(fd, 0, os.SEEK_CUR)
+        end = os.lseek(fd, 0, os.SEEK_END)
+        os.lseek(fd, cur, os.SEEK_SET)
+        return int(end)
+    except OSError:
+        return 0
+
+
+def _win32_query_handle_device_number(handle: int) -> int | None:
+    """Query IOCTL_STORAGE_GET_DEVICE_NUMBER on an open Windows physical disk handle."""
+    if sys.platform != "win32":
+        return None
+    buf = ctypes.create_string_buffer(16)
+    returned = wintypes.DWORD(0)
+    ok = bool(
+        _k32().DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            None,
+            0,
+            buf,
+            len(buf),
+            ctypes.byref(returned),
+            None,
+        )
+    )
+    if not ok or returned.value < 12:
+        return None
+    device_type, device_number, _part_num = struct.unpack_from("<III", buf.raw, 0)
+    # FILE_DEVICE_DISK == 7
+    if device_type != 7:
+        return None
+    return int(device_number)
+
+
+def _win32_query_handle_length(handle: int) -> int | None:
+    """Query IOCTL_DISK_GET_LENGTH_INFO on an open Windows disk handle."""
+    if sys.platform != "win32":
+        return None
+    buf = ctypes.create_string_buffer(16)
+    returned = wintypes.DWORD(0)
+    ok = bool(
+        _k32().DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_LENGTH_INFO,
+            None,
+            0,
+            buf,
+            len(buf),
+            ctypes.byref(returned),
+            None,
+        )
+    )
+    if not ok or returned.value < 8:
+        return None
+    length = struct.unpack_from("<q", buf.raw, 0)[0]
+    return int(length) if length > 0 else None
+
+
 class LinuxDeviceBackend:
     """Raw read/write access to a Linux block device or backing file."""
 
@@ -80,6 +160,7 @@ class LinuxDeviceBackend:
         self._expected_identity = expected_identity
         self._canonical: CanonicalDiskIdentity | None = None
         self._fd: int | None = None
+        self.capacity_bytes: int | None = None
 
     def open(self) -> None:
         if not sys.platform.startswith("linux"):
@@ -183,6 +264,17 @@ class LinuxDeviceBackend:
         size = _query_fd_size_bytes(self._fd, is_blk=is_blk)
         if size <= 0 and self.device.size > 0:
             raise DeviceError(f"Target {self._path} reported zero usable bytes.")
+        if (
+            not canonical.is_backing_file
+            and canonical.disk_size
+            and size > 0
+            and size != canonical.disk_size
+        ):
+            raise DeviceError(
+                f"Open handle capacity mismatch on {self._path}: "
+                f"expected {canonical.disk_size}, got {size}."
+            )
+        self.capacity_bytes = size if size > 0 else canonical.disk_size
 
     def _unmount_all(self, mounted_sources: list[str] | None = None) -> None:
         targets = mounted_sources if mounted_sources is not None else get_mounted_sources_for_disk(self._path)
@@ -223,7 +315,8 @@ class LinuxDeviceBackend:
     def flush(self) -> None:
         self._require_fd()
         os.fsync(self._fd)
-        if shutil.which("blockdev"):
+        st = os.fstat(self._fd)
+        if stat.S_ISBLK(st.st_mode) and shutil.which("blockdev"):
             res = subprocess.run(["blockdev", "--rereadpt", self._path], capture_output=True, text=True, timeout=15)
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout or "").strip()
@@ -258,7 +351,9 @@ class DarwinDeviceBackend:
             raw = raw.replace("/dev/disk", "/dev/rdisk", 1)
         self._path = raw
         self._block_path = raw.replace("/dev/rdisk", "/dev/disk", 1)
+        self._canonical: CanonicalDiskIdentity | None = None
         self._fd: int | None = None
+        self.capacity_bytes: int | None = None
 
     def open(self) -> None:
         if sys.platform != "darwin":
@@ -269,27 +364,90 @@ class DarwinDeviceBackend:
             expected_identity=self._expected_identity,
             platform_override="darwin",
         )
-        self._block_path = canonical.canonical_disk
-        self._path = canonical.canonical_disk.replace("/dev/disk", "/dev/rdisk", 1)
+        self._canonical = canonical
+        if canonical.is_backing_file:
+            self._path = canonical.canonical_disk
+            self._block_path = canonical.canonical_disk
+        else:
+            self._block_path = canonical.canonical_disk
+            self._path = canonical.canonical_disk.replace("/dev/disk", "/dev/rdisk", 1)
 
-        try:
-            res = subprocess.run(
-                ["diskutil", "unmountDisk", "force", self._block_path],
-                capture_output=True,
-                text=True,
-                timeout=30,
+            try:
+                res = subprocess.run(
+                    ["diskutil", "unmountDisk", "force", self._block_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise DeviceError(f"Failed unmounting {self._block_path}: {exc}") from exc
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip()
+                raise DeviceError(f"diskutil unmountDisk failed on {self._block_path}: {detail}")
+
+            # SB-12: Revalidate canonical identity after unmount and immediately before open
+            canonical = assert_safe_target_device(
+                self.device,
+                expected_identity=canonical,
+                platform_override="darwin",
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise DeviceError(f"Failed unmounting {self._block_path}: {exc}") from exc
-        if res.returncode != 0:
-            detail = (res.stderr or res.stdout or "").strip()
-            raise DeviceError(f"diskutil unmountDisk failed on {self._block_path}: {detail}")
 
         flags = os.O_RDWR | getattr(os, "O_EXLOCK", 0)
         try:
             self._fd = os.open(self._path, flags)
         except OSError as exc:
             raise DeviceError(f"Cannot open {self._path}: {exc}") from exc
+
+        try:
+            self._validate_open_handle(canonical)
+        except Exception:
+            self.close()
+            raise
+
+    def _validate_open_handle(self, canonical: CanonicalDiskIdentity) -> None:
+        if self._fd is None:
+            raise DeviceError("macOS device handle is not open")
+        fd_st = os.fstat(self._fd)
+        if canonical.is_backing_file:
+            if not stat.S_ISREG(fd_st.st_mode):
+                raise DeviceError(f"Opened handle for {self._path} is no longer a regular file.")
+            self.capacity_bytes = int(fd_st.st_size)
+            return
+
+        if not (stat.S_ISCHR(fd_st.st_mode) or stat.S_ISBLK(fd_st.st_mode)):
+            raise DeviceError(f"Opened handle for {self._path} is not a raw/block disk device.")
+
+        try:
+            node_st = os.stat(self._path)
+        except OSError as exc:
+            raise DeviceError(f"Device node vanished during open on {self._path}: {exc}") from exc
+        if major_minor(fd_st.st_rdev) != major_minor(node_st.st_rdev):
+            raise DeviceError(
+                f"macOS opened handle device identity mismatch on {self._path}: "
+                f"expected {major_minor(node_st.st_rdev)}, got {major_minor(fd_st.st_rdev)}."
+            )
+
+        size = _query_darwin_fd_size_bytes(self._fd)
+        if size <= 0:
+            raise DeviceError(f"macOS opened handle on {self._path} reported zero/unknown capacity.")
+        if canonical.disk_size and size != canonical.disk_size:
+            raise DeviceError(
+                f"macOS opened handle size changed between guard and open on {self._path}: "
+                f"expected {canonical.disk_size}, got {size}."
+            )
+
+        plist = _diskutil_info_plist(canonical.canonical_disk)
+        if plist:
+            if plist.get("WholeDisk") is False:
+                raise DeviceError(f"macOS target {self._path} is no longer a whole disk.")
+            total_sz = plist.get("TotalSize")
+            if total_sz and int(total_sz) != size:
+                raise DeviceError(
+                    f"macOS diskutil size mismatch on {self._path}: handle={size}, diskutil={total_sz}."
+                )
+
+        assert_safe_target_device(self.device, expected_identity=canonical, platform_override="darwin")
+        self.capacity_bytes = size
 
     def seek(self, offset: int) -> None:
         if self._fd is None:
@@ -337,7 +495,9 @@ class WindowsDeviceBackend:
         self.device = device
         self._expected_identity = expected_identity
         self._path = _normalize_device_path(device.device_id)
+        self._canonical: CanonicalDiskIdentity | None = None
         self._handle: int | None = None
+        self.capacity_bytes: int | None = None
 
     def open(self) -> None:
         if sys.platform != "win32":
@@ -347,11 +507,20 @@ class WindowsDeviceBackend:
             expected_identity=self._expected_identity,
             platform_override="win32",
         )
+        self._canonical = canonical
         self._path = canonical.canonical_disk
         disk_number = canonical.disk_number
         if disk_number is None:
             raise DeviceError(f"Cannot determine disk number for {self._path}")
         _dismount_disk(disk_number)
+
+        # SB-12: Revalidate canonical identity after dismount and immediately before CreateFileW
+        canonical = assert_safe_target_device(
+            self.device,
+            expected_identity=canonical,
+            platform_override="win32",
+        )
+
         handle = _k32().CreateFileW(
             self._path,
             GENERIC_READ | GENERIC_WRITE,
@@ -367,6 +536,34 @@ class WindowsDeviceBackend:
                 "Run SmartBoot as administrator."
             )
         self._handle = int(handle)
+        try:
+            self._validate_open_handle(canonical)
+        except Exception:
+            self.close()
+            raise
+
+    def _validate_open_handle(self, canonical: CanonicalDiskIdentity) -> None:
+        self._require_handle()
+        actual_num = _win32_query_handle_device_number(self._handle)
+        if actual_num is None:
+            raise DeviceError(
+                f"Cannot prove Windows physical disk identity for opened handle {self._path}."
+            )
+        if canonical.disk_number is not None and actual_num != canonical.disk_number:
+            raise DeviceError(
+                f"Windows opened handle device number mismatch on {self._path}: "
+                f"expected PhysicalDrive{canonical.disk_number}, got PhysicalDrive{actual_num}."
+            )
+        handle_len = _win32_query_handle_length(self._handle)
+        if handle_len is None or handle_len <= 0:
+            raise DeviceError(f"Windows opened handle {self._path} reported zero/unknown capacity.")
+        if canonical.disk_size and handle_len != canonical.disk_size:
+            raise DeviceError(
+                f"Windows opened handle size changed between guard and open on {self._path}: "
+                f"expected {canonical.disk_size}, got {handle_len}."
+            )
+        assert_safe_target_device(self.device, expected_identity=canonical, platform_override="win32")
+        self.capacity_bytes = handle_len
 
     def seek(self, offset: int) -> None:
         self._require_handle()
@@ -453,6 +650,17 @@ def _k32():
         ]
         _kernel32.FlushFileBuffers.restype = wintypes.BOOL
         _kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+        _kernel32.DeviceIoControl.restype = wintypes.BOOL
+        _kernel32.DeviceIoControl.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPVOID,
+        ]
         _kernel32.CloseHandle.restype = wintypes.BOOL
         _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     return _kernel32
