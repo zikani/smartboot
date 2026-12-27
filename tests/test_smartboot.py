@@ -2222,6 +2222,190 @@ console.log("server_hardening_ok");
             self.assertFalse(bad_res.valid)
             self.assertFalse(BootloaderInstaller(fake_app).has_verified_uefi_ntfs())
 
+    def test_container_image_helpers_and_writer_dispatch(self) -> None:
+        from imaging.containers import describe_container_image, inspect_container_image
+        from imaging.safety import CanonicalDiskIdentity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Minimal FFU
+            manifest = b"DevicePlatformId=SmartBoot.CI\nSectorSize=512\n"
+            sec = struct.pack("<I12sIIII", 32, b"SignedImage ", 128, 0x800C, 0, 0)
+            pad = b"\x00" * (128 * 1024 - len(sec))
+            img = struct.pack("<I12sII", 24, b"ImageFlash  ", len(manifest), 128 * 1024) + manifest
+            ffu = tmp_dir / "device.ffu"
+            ffu.write_bytes(sec + pad + img)
+
+            data = inspect_container_image(ffu)
+            self.assertIsNotNone(data)
+            self.assertEqual(data["container_type"], "FFU")
+            self.assertIn("SmartBoot.CI", describe_container_image(ffu) or "")
+
+            # Writer dispatches .ffu to apply_ffu_image on Windows PhysicalDrive targets
+            dev = UsbDevice(r"\\.\PhysicalDrive3", "USB Drive", 8 * 1024**3)
+            fake_id = CanonicalDiskIdentity(
+                platform="win32",
+                canonical_disk=r"\\.\PhysicalDrive3",
+                realpath=r"\\.\PhysicalDrive3",
+                disk_number=3,
+                disk_size=8 * 1024**3,
+            )
+            writer = ImageWriter(BootloaderInstaller(ROOT))
+            logs: list[str] = []
+            with (
+                mock.patch("imaging.writer.assert_safe_target_device", return_value=fake_id),
+                mock.patch("imaging.writer.detect_device_locks", return_value=[]),
+                mock.patch("imaging.writer.apply_ffu_image", return_value="dism.exe") as mock_ffu,
+            ):
+                writer.run(
+                    WriteRequest(image=ffu, device=dev, scheme="gpt"),
+                    lambda _p: None,
+                    logs.append,
+                    threading.Event(),
+                )
+            mock_ffu.assert_called_once_with(ffu, 3)
+            self.assertTrue(any("FFU image applied" in line for line in logs))
+
+    def test_formatter_in_process_fat32_and_ext2_fallbacks(self) -> None:
+        from imaging.native_format import verify_ext2_superblock, verify_fat32_boot_sector
+
+        dev = UsbDevice("/dev/sdb", "Removable USB", 64 * 1024**2)
+        with tempfile.TemporaryDirectory() as tmp:
+            part_img = Path(tmp) / "part1.img"
+            part_size = 40 * 1024 * 1024
+            with part_img.open("wb") as fh:
+                fh.truncate(part_size)
+
+            good_parted_m = (
+                "BYT;\n"
+                "/dev/sdb:67108864B:scsi:512:512:msdos:USB Flash:;\n"
+                f"1:1048576B:{1048576 + part_size - 1}B:{part_size}B:fat32::boot;\n"
+            )
+
+            def _runner(argv, **kwargs):
+                if "print" in argv and "-m" in argv:
+                    return subprocess.CompletedProcess(argv, 0, good_parted_m, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            for fs, verifier in (("FAT32", verify_fat32_boot_sector), ("ext2", verify_ext2_superblock)):
+                logs: list[str] = []
+                # Provide parted only (no mkfs.vfat / mkfs.ext2) -> must fall back to in-process formatter
+                with (
+                    mock.patch("sys.platform", "linux"),
+                    mock.patch("imaging.safety._read_proc_mounts", return_value=[("/dev/nvme0n1p1", "/")]),
+                    mock.patch("imaging.formatter.get_mounted_sources_for_disk", return_value=[]),
+                    mock.patch("os.path.exists", return_value=True),
+                    mock.patch("shutil.which", side_effect=lambda n: f"/sbin/{n}" if n in ("parted", "mount") else None),
+                    mock.patch("subprocess.run", side_effect=_runner),
+                    mock.patch("imaging.native_format.format_fat32_in_process", wraps=__import__("imaging.native_format", fromlist=["format_fat32_in_process"]).format_fat32_in_process),
+                ):
+                    # Redirect /dev/sdb1 writes cleanly to temp file
+                    real_path = Path
+
+                    def _redirect_path(p):
+                        if str(p) == "/dev/sdb1":
+                            return part_img
+                        return real_path(p)
+
+                    with mock.patch("imaging.formatter.Path", side_effect=_redirect_path):
+                        mnt = DiskFormatter("linux").format_device(
+                            dev,
+                            "mbr",
+                            fs,
+                            "INPROC",
+                            extended_label_icon=False,
+                            log=logs.append,
+                        )
+                        shutil.rmtree(mnt, ignore_errors=True)
+                self.assertTrue(verifier(part_img)[0], f"In-process fallback failed verification for {fs}")
+                self.assertTrue(any("in-process" in line.lower() for line in logs))
+
+    def test_gui_secureboot_warning_banner_and_continue_gate(self) -> None:
+        from types import SimpleNamespace
+        from PyQt6.QtWidgets import QApplication
+        from gui.main_window import MainWindow
+
+        _app = QApplication.instance() or QApplication([])
+        win = MainWindow(ROOT, auto_scan=False)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                iso = Path(tmp) / "revoked_sample.iso"
+                iso.write_bytes(b"ISO")
+                win._selected_image = iso
+                fake_report = SimpleNamespace(
+                    path=str(tmp + "/EFI/BOOT/bootx64.efi"),
+                    dbx_revoked=True,
+                    sbat_status="ok",
+                )
+                win._on_security_audited(iso, [fake_report])
+                self.assertFalse(win.security_banner.isHidden())
+                self.assertIn("revoked bootloader", win.security_banner_label.text())
+                win._dismiss_security_banner()
+                self.assertTrue(win.security_banner.isHidden())
+                self.assertTrue(win._secureboot_warning_dismissed)
+        finally:
+            win.close()
+
+    def test_headless_cli_subcommands(self) -> None:
+        import cli
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "cli_test.iso"
+            _make_minimal_iso(iso, label="CLI_ISO")
+
+            def _run_cli(argv: list[str]) -> tuple[int, str]:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    code = cli.main(argv)
+                return code, buf.getvalue()
+
+            code, out = _run_cli(["hash", str(iso), "--algo", "sha256", "--json"])
+            self.assertEqual(code, 0)
+            self.assertEqual(len(json.loads(out)["sha256"]), 64)
+
+            code, out = _run_cli(["inspect", str(iso), "--json"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["volume_label"], "CLI_ISO")
+
+            code, out = _run_cli(["fetch-windows", "--list-releases", "--json"])
+            self.assertEqual(code, 0)
+            self.assertGreaterEqual(len(json.loads(out)["releases"]), 1)
+
+            code, out = _run_cli(["bootloader-status", "--json"])
+            self.assertEqual(code, 0)
+            self.assertIn("offline_bundle", json.loads(out))
+
+            fake_dev = UsbDevice("/dev/sdz", "Mock USB", 8 * 1024**3)
+            with mock.patch("usb.devices.list_usb_devices", return_value=[fake_dev]):
+                code, out = _run_cli(["list-devices", "--json"])
+                self.assertEqual(code, 0)
+                token = json.loads(out)["devices"][0]["confirmation_token"]
+
+                code, out = _run_cli(["write", "--image", str(iso), "--device", "/dev/sdz", "--dry-run", "--json"])
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out)["confirmation_token_required"], token)
+
+                # Without --confirm token, destructive write MUST be refused (exit code 3)
+                code, _ = _run_cli(["write", "--image", str(iso), "--device", "/dev/sdz", "--confirm", "WRONG"])
+                self.assertEqual(code, 3)
+
+    def test_packaging_configs_present(self) -> None:
+        required = [
+            ROOT / "pyproject.toml",
+            ROOT / "cli.py",
+            ROOT / "packaging" / "smartboot.spec",
+            ROOT / "packaging" / "windows" / "smartboot.iss",
+            ROOT / "packaging" / "linux" / "build_appimage.sh",
+            ROOT / "packaging" / "linux" / "smartboot.desktop",
+            ROOT / "packaging" / "RELEASE.md",
+        ]
+        for path in required:
+            self.assertTrue(path.is_file(), f"Missing packaging/release file: {path}")
+        release_md = (ROOT / "packaging" / "RELEASE.md").read_text(encoding="utf-8")
+        self.assertIn("not** part of SmartBoot release builds", release_md)
+
 
 if __name__ == "__main__":
     unittest.main()

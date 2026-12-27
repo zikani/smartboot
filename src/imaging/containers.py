@@ -408,3 +408,89 @@ def pick_primary_7z_member(members: list[str]) -> Optional[str]:
         return preferred[0]
     files = [m for m in members if not m.endswith("/")]
     return files[0] if files else None
+
+
+def inspect_container_image(path: Path) -> Optional[dict]:
+    """Return a JSON-serializable summary dict for WIM/ESD, VHDX, FFU, or 7z images, else None."""
+    p = Path(path)
+    ext = p.suffix.lower()
+    if ext in (".wim", ".esd", ".swm"):
+        info = inspect_wim(p)
+        return {
+            "container_type": ext.lstrip(".").upper(),
+            "compression": info.compression,
+            "image_count": info.image_count,
+            "boot_index": info.boot_index,
+            "images": [
+                {
+                    "index": im.index,
+                    "name": im.name,
+                    "architecture": im.architecture,
+                    "version": im.version,
+                    "total_bytes": im.total_bytes,
+                }
+                for im in info.images
+            ],
+        }
+    if ext == ".vhdx":
+        info = inspect_vhdx(p)
+        return {
+            "container_type": "VHDX",
+            "virtual_disk_size": info.virtual_disk_size,
+            "logical_sector_size": info.logical_sector_size,
+            "physical_sector_size": info.physical_sector_size,
+            "block_size": info.block_size,
+            "is_fixed": info.is_fixed,
+            "has_parent": info.has_parent,
+        }
+    if ext == ".ffu":
+        info = inspect_ffu(p)
+        return {
+            "container_type": "FFU",
+            "chunk_size_kb": info.chunk_size_kb,
+            "block_size_bytes": info.block_size_bytes,
+            "sector_size_bytes": info.sector_size_bytes,
+            "platform_id": info.platform_id,
+            "manifest_length": info.manifest_length,
+        }
+    if ext == ".7z" or is_7z_archive(p):
+        members: list[str] = []
+        primary: Optional[str] = None
+        note = ""
+        try:
+            members = list_7z_members(p)
+            primary = pick_primary_7z_member(members)
+        except Exception as exc:
+            note = str(exc)
+        return {
+            "container_type": "7Z",
+            "member_count": len(members),
+            "primary_member": primary,
+            "members": members[:50],
+            "note": note,
+        }
+    return None
+
+
+def describe_container_image(path: Path) -> Optional[str]:
+    """Return a concise single-line description of a container image for GUI/CLI display."""
+    data = inspect_container_image(path)
+    if not data:
+        return None
+    ctype = data["container_type"]
+    if ctype in ("WIM", "ESD", "SWM"):
+        first = data["images"][0]["name"] if data["images"] else "unnamed"
+        return f"{ctype} ({data['compression']}, {data['image_count']} edition(s): {first})"
+    if ctype == "VHDX":
+        kind = "fixed" if data["is_fixed"] else "dynamic"
+        gb = data["virtual_disk_size"] / (1024**3)
+        return f"VHDX ({kind}, {gb:.2f} GiB virtual, {data['logical_sector_size']}B sectors)"
+    if ctype == "FFU":
+        plat = data["platform_id"] or "generic"
+        return f"FFU (platform={plat}, chunk={data['chunk_size_kb']} KiB, sector={data['sector_size_bytes'] or 512}B)"
+    if ctype == "7Z":
+        if data["primary_member"]:
+            return f"7z archive ({data['member_count']} file(s), primary: {data['primary_member']})"
+        return f"7z archive ({data['note'] or 'ready'})"
+    return None
+

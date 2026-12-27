@@ -415,9 +415,20 @@ class DiskFormatter:
         part2 = f"{dev}{sep}2"
 
         # Preflight-check formatter executable availability BEFORE wiping anything destructive
+        fs_upper = filesystem.upper()
         mkfs_cmd = linux_mkfs_command(part1, filesystem, label, cluster_size, quick_format)
+        use_in_process_fs: Optional[str] = None
         if not mkfs_cmd:
-            raise RuntimeError(f"Formatter tool for {filesystem} is not installed.")
+            if fs_upper in ("FAT32", "LARGE FAT32"):
+                use_in_process_fs = "fat32"
+                if log:
+                    log(f"External mkfs.vfat not found; will format {part1} via built-in in-process FAT32 formatter.")
+            elif fs_upper == "EXT2":
+                use_in_process_fs = "ext2"
+                if log:
+                    log(f"External mkfs.ext2 not found; will format {part1} via built-in in-process ext2 formatter.")
+            else:
+                raise RuntimeError(f"Formatter tool for {filesystem} is not installed.")
 
         pt_label = "gpt" if scheme == "gpt" else "msdos"
         tail_mb = 2 if (fix_old_bios and pt_label == "msdos") or (uefi_ntfs_helper and filesystem.upper() == "NTFS") else 0
@@ -534,19 +545,49 @@ class DiskFormatter:
             )
 
         # Verify actual on-disk partition table layout BEFORE invoking any mkfs
-        self._verify_linux_partition_table(
+        verified_parts = self._verify_linux_partition_table(
             dev=dev,
             parted=parted,
             expected_pt_label=pt_label,
             expected_part_nums=expected_part_nums,
         )
 
-        _run_checked_command(
-            "mkfs_primary",
-            mkfs_cmd,
-            timeout=120,
-            partial_destructive=True,
-        )
+        if mkfs_cmd is not None:
+            _run_checked_command(
+                "mkfs_primary",
+                mkfs_cmd,
+                timeout=120,
+                partial_destructive=True,
+            )
+        elif use_in_process_fs == "fat32":
+            from imaging.native_format import format_fat32_in_process
+
+            part_size = verified_parts[0].size_bytes
+            summary = format_fat32_in_process(
+                Path(part1),
+                size_bytes=part_size,
+                label=label,
+                cluster_size=cluster_size,
+            )
+            if log:
+                log(
+                    f"In-process FAT32 formatted {part1} ({summary.total_bytes} bytes, "
+                    f"cluster={summary.cluster_or_block_size}B, id={summary.volume_id})."
+                )
+        elif use_in_process_fs == "ext2":
+            from imaging.native_format import format_ext2_in_process
+
+            part_size = verified_parts[0].size_bytes
+            summary = format_ext2_in_process(
+                Path(part1),
+                size_bytes=part_size,
+                label=label,
+            )
+            if log:
+                log(
+                    f"In-process ext2 formatted {part1} ({summary.total_bytes} bytes, "
+                    f"block={summary.cluster_or_block_size}B, uuid={summary.volume_id})."
+                )
 
         if has_persistence:
             p_lbl = sanitize_volume_label(persistence_label or "writable", "ext4")

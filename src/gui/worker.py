@@ -197,3 +197,24 @@ class DownloadThread(QThread):
             self.failed.emit("Download cancelled.")
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class SecureBootAuditThread(QThread):
+    """Background worker that audits an image for DBX/SBAT-revoked EFI binaries."""
+
+    audited = pyqtSignal(object, object)  # (Path, list[EfiAuditReport])
+    failed = pyqtSignal(str)
+
+    def __init__(self, target: Path, parent=None) -> None:
+        super().__init__(parent)
+        self._target = target
+
+    def run(self) -> None:
+        try:
+            from security.pki import audit_image_or_directory
+
+            reports = audit_image_or_directory(self._target)
+            self.audited.emit(self._target, reports)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+

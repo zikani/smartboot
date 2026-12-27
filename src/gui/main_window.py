@@ -51,8 +51,15 @@ from gui.dialogs import (
 from gui.elevation import is_elevated, relaunch_elevated
 from gui.icons import get_icon
 from gui.settings import AppSettings, SettingsStore
-from gui.worker import DeviceScanThread, DriveBackupThread, IsoProbeThread, WriteThread
+from gui.worker import (
+    DeviceScanThread,
+    DriveBackupThread,
+    IsoProbeThread,
+    SecureBootAuditThread,
+    WriteThread,
+)
 from imaging.backup import BackupResult
+from imaging.containers import describe_container_image
 from imaging.formatter import check_filesystem_support
 from imaging.iso import ImageInfo
 from imaging.writer import (
@@ -308,7 +315,7 @@ QFrame#hLine {
 }
 """
 
-_SUPPORTED_EXTS = (".iso", ".img", ".dd", ".bin", ".gz", ".xz", ".bz2", ".zst", ".zip", ".vhd", ".vhdx", ".ffu", ".7z")
+_SUPPORTED_EXTS = (".iso", ".img", ".dd", ".bin", ".gz", ".xz", ".bz2", ".zst", ".zip", ".vhd", ".vhdx", ".ffu", ".wim", ".esd", ".7z")
 
 _CLUSTER_SIZES = [
     ("4096 bytes (Default)", 4096),
@@ -349,6 +356,7 @@ class MainWindow(QMainWindow):
         self._probe_thread: IsoProbeThread | None = None
         self._write_thread: WriteThread | None = None
         self._backup_thread: DriveBackupThread | None = None
+        self._audit_thread: SecureBootAuditThread | None = None
 
         self._settings_store = SettingsStore()
         self._settings: AppSettings = self._settings_store.load()
@@ -357,6 +365,9 @@ class MainWindow(QMainWindow):
         self._selected_image: Path | None = None
         self._image_info: ImageInfo | None = None
         self._last_image_sha256: str = ""
+        self._container_summary: str = ""
+        self._secureboot_revoked_reports: list = []
+        self._secureboot_warning_dismissed: bool = False
         self._dark_mode = self._settings.dark_mode
         self._expand_advanced_default = self._settings.expand_advanced
         self._op_start_ts: float | None = None
@@ -712,6 +723,28 @@ class MainWindow(QMainWindow):
         sw_lay.addWidget(self.elapsed_label, 1, Qt.AlignmentFlag.AlignRight)
         outer.addWidget(status_well)
 
+        # Contextual Secure Boot / DBX / SBAT warning banner (hidden until revocation detected)
+        self.security_banner = QFrame()
+        self.security_banner.setObjectName("securityBanner")
+        sb_lay = QHBoxLayout(self.security_banner)
+        sb_lay.setContentsMargins(8, 5, 8, 5)
+        sb_lay.setSpacing(6)
+        self.security_banner_label = QLabel("")
+        self.security_banner_label.setWordWrap(True)
+        self.security_inspect_btn = QPushButton("Inspect…")
+        self.security_inspect_btn.setFixedWidth(72)
+        self.security_inspect_btn.clicked.connect(
+            lambda: SecureBootAuditDialog(self, initial_target=self._selected_image).exec()
+        )
+        self.security_dismiss_btn = QPushButton("Dismiss")
+        self.security_dismiss_btn.setFixedWidth(68)
+        self.security_dismiss_btn.clicked.connect(self._dismiss_security_banner)
+        sb_lay.addWidget(self.security_banner_label, 1)
+        sb_lay.addWidget(self.security_inspect_btn)
+        sb_lay.addWidget(self.security_dismiss_btn)
+        self.security_banner.setVisible(False)
+        outer.addWidget(self.security_banner)
+
         outer.addStretch(1)
 
         # ==================== BOTTOM BAR (Icons + START / CLOSE) ====================
@@ -1065,7 +1098,7 @@ class MainWindow(QMainWindow):
             self,
             "Select disk or ISO image",
             start_dir,
-            "Disk images (*.iso *.img *.dd *.bin *.gz *.xz *.bz2 *.zst *.zip *.vhd *.vhdx *.ffu *.7z);;All files (*.*)",
+            "Disk images (*.iso *.img *.dd *.bin *.gz *.xz *.bz2 *.zst *.zip *.vhd *.vhdx *.ffu *.wim *.esd *.7z);;All files (*.*)",
         )
         if path:
             p = Path(path)
@@ -1123,6 +1156,10 @@ class MainWindow(QMainWindow):
             self._warn(f"Image file not found:\n{path}")
             return
         self._selected_image = path
+        self._container_summary = ""
+        self._secureboot_revoked_reports = []
+        self._secureboot_warning_dismissed = False
+        self.security_banner.setVisible(False)
         if path not in self._recent_images:
             self._recent_images.insert(0, path)
         self.boot_combo.blockSignals(True)
@@ -1134,11 +1171,27 @@ class MainWindow(QMainWindow):
         self._set_status(f"Inspecting {path.name}…")
         self._append_log(f"Selected image: {path}")
 
+        try:
+            c_desc = describe_container_image(path)
+            if c_desc:
+                self._container_summary = c_desc
+                self._append_log(f"Container metadata: {c_desc}")
+        except Exception as exc:
+            self._append_log(f"Container inspection note: {exc}")
+
         self._probe_thread = IsoProbeThread(path, self)
         self._probe_thread.probed.connect(self._on_image_probed)
         self._probe_thread.failed.connect(self._on_probe_failed)
         self._probe_thread.finished.connect(self._on_worker_finished)
         self._probe_thread.start()
+
+        # Run lightweight background Secure Boot / DBX / SBAT audit for UEFI-capable images
+        if path.suffix.lower() in (".iso", ".efi"):
+            audit_thread = SecureBootAuditThread(path, self)
+            audit_thread.audited.connect(self._on_security_audited)
+            audit_thread.finished.connect(self._on_worker_finished)
+            self._audit_thread = audit_thread
+            audit_thread.start()
 
     def _on_image_probed(self, info: ImageInfo) -> None:
         self._image_info = info
@@ -1169,7 +1222,36 @@ class MainWindow(QMainWindow):
         self.volume_label_edit.setText(info.volume_label or "SMARTBOOT")
         self._on_fs_changed()
         self._sync_boot_controls()
-        self._set_status("READY")
+        if self._container_summary:
+            self.boot_combo.setToolTip(self._container_summary)
+            self._set_status(f"READY — {self._container_summary}")
+        else:
+            self.boot_combo.setToolTip(info.describe())
+            self._set_status("READY")
+
+    def _on_security_audited(self, target: Path, reports: list) -> None:
+        if target != self._selected_image:
+            return
+        revoked = [r for r in reports if getattr(r, "dbx_revoked", False) or getattr(r, "sbat_status", "") == "revoked"]
+        self._secureboot_revoked_reports = revoked
+        if not revoked:
+            self.security_banner.setVisible(False)
+            return
+        names = ", ".join(Path(r.path).name for r in revoked[:2])
+        extra = f" (+{len(revoked) - 2} more)" if len(revoked) > 2 else ""
+        msg = f"Secure Boot warning: {len(revoked)} revoked bootloader(s) detected ({names}{extra})."
+        self.security_banner_label.setText(msg)
+        self.security_banner.setStyleSheet(
+            "QFrame#securityBanner { background-color: #fef3c7; border: 1px solid #d97706; border-radius: 3px; }"
+            "QLabel { color: #78350f; font-size: 11px; font-weight: 600; }"
+        )
+        self.security_banner.setVisible(True)
+        self._append_log(msg)
+
+    def _dismiss_security_banner(self) -> None:
+        self._secureboot_warning_dismissed = True
+        self.security_banner.setVisible(False)
+        self._append_log("Secure Boot warning banner dismissed by user (may continue write).")
 
     def _on_probe_failed(self, err: str) -> None:
         self._image_info = None
@@ -1226,6 +1308,33 @@ class MainWindow(QMainWindow):
             )
             if ntfs_ans != QMessageBox.StandardButton.Yes:
                 return
+
+        if (
+            boot_sel == "iso"
+            and self._secureboot_revoked_reports
+            and not self._secureboot_warning_dismissed
+        ):
+            sb_box = QMessageBox(self)
+            sb_box.setIcon(QMessageBox.Icon.Warning)
+            sb_box.setWindowTitle("Secure Boot Revocation Warning")
+            sb_box.setText(
+                f"Detected {len(self._secureboot_revoked_reports)} EFI bootloader(s) flagged as "
+                "revoked by UEFI DBX or SBAT policy.\n\n"
+                "This drive may fail to boot on systems with Secure Boot enabled. You can inspect "
+                "the audit report or continue anyway."
+            )
+            inspect_btn = sb_box.addButton("Inspect Audit…", QMessageBox.ButtonRole.HelpRole)
+            cont_btn = sb_box.addButton("Continue Anyway", QMessageBox.ButtonRole.AcceptRole)
+            sb_box.addButton(QMessageBox.StandardButton.Cancel)
+            sb_box.exec()
+            clicked = sb_box.clickedButton()
+            if clicked == inspect_btn:
+                SecureBootAuditDialog(self, initial_target=self._selected_image).exec()
+                return
+            if clicked != cont_btn:
+                return
+            self._secureboot_warning_dismissed = True
+            self.security_banner.setVisible(False)
 
         if sys.platform == "win32" and not is_elevated():
             answer = QMessageBox.question(
@@ -1536,7 +1645,7 @@ class MainWindow(QMainWindow):
 
     def _active_threads(self) -> list:
         active = []
-        for attr in ("_scan_thread", "_probe_thread", "_write_thread", "_backup_thread"):
+        for attr in ("_scan_thread", "_probe_thread", "_audit_thread", "_write_thread", "_backup_thread"):
             thread = getattr(self, attr, None)
             if thread is not None and thread.isRunning():
                 active.append(thread)
@@ -1549,7 +1658,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._cancel.set()
         # Allow quick read-only background workers to wind down cooperatively without force-termination
-        for attr in ("_scan_thread", "_probe_thread"):
+        for attr in ("_scan_thread", "_probe_thread", "_audit_thread"):
             thread = getattr(self, attr, None)
             if thread is not None and thread.isRunning():
                 thread.wait(250)
@@ -1567,7 +1676,7 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.stop()
         self._log_dialog.close()
         self._save_settings()
-        for attr in ("_scan_thread", "_probe_thread", "_write_thread", "_backup_thread"):
+        for attr in ("_scan_thread", "_probe_thread", "_audit_thread", "_write_thread", "_backup_thread"):
             setattr(self, attr, None)
         super().closeEvent(event)
 

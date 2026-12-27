@@ -45,10 +45,14 @@ def _run_smoke_test() -> int:
     return 0
 
 
-if __name__ == "__main__":
+def main() -> int:
     if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
         print("Usage: SmartBoot [--image PATH] [--device ID] [--scheme mbr|gpt|auto] [--autostart] [--smoke-test]")
-        raise SystemExit(0)
+        return 0
     if "--smoke-test" in sys.argv[1:]:
-        raise SystemExit(_run_smoke_test())
-    raise SystemExit(run(ROOT, _preset_from_argv()))
+        return _run_smoke_test()
+    return run(ROOT, _preset_from_argv())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

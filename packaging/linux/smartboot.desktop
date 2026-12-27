@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SmartBoot
+Comment=Create bootable USB drives with Secure Boot auditing
+Exec=SmartBoot
+Icon=smartboot
+Categories=System;Utility;
+Terminal=false
+StartupWMClass=SmartBoot

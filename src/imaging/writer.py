@@ -18,6 +18,7 @@ from typing import Callable, Optional
 
 from bootloader.installer import BootloaderInstaller
 from imaging.compressed import is_compressed_image, open_image_stream, preflight_stream_size
+from imaging.containers import apply_ffu_image, apply_wim_image, describe_container_image
 from imaging.device import CHUNK_SIZE, detect_device_locks, open_device
 from imaging.formatter import DiskFormatter
 from imaging.iso import ImageKind, build_iso_file_manifest, extract_iso_python, probe_image
@@ -209,6 +210,12 @@ class ImageWriter:
                     "expanded size unknown until preflight scan)."
                 )
             log(f"Detected {info.describe()}.")
+            try:
+                container_desc = describe_container_image(request.image)
+                if container_desc:
+                    log(f"Container metadata: {container_desc}")
+            except Exception as exc:
+                log(f"Container metadata inspection skipped: {exc}")
 
             if info.size_known and target_capacity > 0 and info.size > target_capacity:
                 raise ValueError(
@@ -274,6 +281,17 @@ class ImageWriter:
 
         # Revalidate canonical device identity immediately before entering write pipeline
         assert_safe_target_device(request.device, expected_identity=initial_identity)
+
+        img_ext = request.image.suffix.lower() if request.boot_selection == "iso" else ""
+        if img_ext == ".ffu":
+            if initial_identity.disk_number is None:
+                raise RuntimeError("Direct FFU deployment is only supported on Windows PhysicalDrive targets.")
+            log(f"Applying FFU image {request.image.name} to PhysicalDrive{initial_identity.disk_number}…")
+            progress(20)
+            tool = apply_ffu_image(request.image, initial_identity.disk_number)
+            log(f"FFU image applied via {tool}.")
+            progress(100)
+            return
 
         if use_raw_dd and info is not None:
             self._write_raw_dd(
@@ -430,7 +448,12 @@ class ImageWriter:
         try:
             _check_cancel(cancel)
             if request.boot_selection == "iso" and info is not None:
-                if request.windows_image_option == "Windows To Go":
+                if request.image.suffix.lower() in (".wim", ".esd"):
+                    log(f"Applying Windows image {request.image.name} (index 1) to {mount_dir}…")
+                    tool = apply_wim_image(request.image, 1, mount_dir)
+                    log(f"Applied {request.image.name} via {tool}.")
+                    source_manifest = build_tree_manifest(mount_dir)
+                elif request.windows_image_option == "Windows To Go":
                     self._deploy_windows_to_go(request.image, mount_dir, progress, log, cancel)
                     source_manifest = build_tree_manifest(mount_dir)
                 else:

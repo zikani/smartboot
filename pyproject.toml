@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smartboot"
+version = "2.0.0"
+description = "Cross-platform USB bootable media creator with Secure Boot auditing, container support, and a scriptable CLI."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "PyQt6>=6.5",
+]
+
+[project.optional-dependencies]
+zstd = ["zstandard>=0.22"]
+sevenz = ["py7zr>=0.21"]
+dev = ["pyinstaller>=6.0", "pytest>=8.0"]
+
+[project.scripts]
+smartboot-cli = "cli:main"
+
+[project.gui-scripts]
+smartboot = "main:main"
+
+[tool.setuptools]
+py-modules = ["cli", "main", "resources"]
+packages = ["bootloader", "gui", "imaging", "security", "usb"]
+
+[tool.setuptools.package-dir]
+bootloader = "src/bootloader"
+gui = "src/gui"
+imaging = "src/imaging"
+security = "src/security"
+usb = "src/usb"
+"" = "."
